@@ -134,11 +134,18 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
             }
         } else {
             // Text: a heading doesn't leave a paragraph open, anything else does.
-            paragraph_open = !trimmed.starts_with('#');
+            paragraph_open = !is_atx_heading(trimmed);
             in_list_item = is_list_item(trimmed);
         }
     }
     false
+}
+
+/// Whether a line (without its indentation) is a Markdown heading: one to six `#` followed by a
+/// space, a tab or the end of the line (`#hashtag` and `#1 rule` are text).
+fn is_atx_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|c| c == ' ' || c == '\t')
 }
 
 /// Whether a line (without its indentation) starts a Markdown list item: `-`, `*` or `+`, or a
@@ -344,5 +351,20 @@ mod tests {
         for text in ["-item", "1.5 percent", "Note: x", "#1 rule"] {
             assert!(!is_list_item(text), "{text}");
         }
+    }
+
+    // -- Only real headings end a paragraph
+
+    #[test]
+    fn only_atx_headings_end_a_paragraph() {
+        assert!(!teaches_write_cypher(
+            "Read-only notes\n    # comments\n    SET is forbidden.\n"
+        ));
+        assert!(!teaches_write_cypher(
+            "Read-only notes\n#1 rule\n    SET is forbidden.\n"
+        ));
+        assert!(!teaches_write_cypher("Notes\n#hashtag\n    SET is forbidden.\n"));
+        assert!(teaches_write_cypher("# Example\n    CREATE (n:X)\n"));
+        assert!(teaches_write_cypher("###### Example\n    CREATE (n:X)\n"));
     }
 }
