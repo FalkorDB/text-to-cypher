@@ -495,6 +495,10 @@ fn create_snowflake_error_response(error_message: &str) -> HttpResponse {
     HttpResponse::BadRequest().json(error_response)
 }
 
+/// How long a discovered schema is reused. Writes made through this server clear it at once;
+/// this bounds how long changes made by other clients stay invisible.
+const SCHEMA_CACHE_TIME_TO_LIVE: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Discovered schemas keyed by (`FalkorDB` connection, graph name).
 ///
 /// Every graph has a generation that each invalidation bumps. A load records the generation
@@ -510,8 +514,15 @@ struct SchemaCache {
 
 impl SchemaCache {
     fn new(max_capacity: u64) -> Self {
+        Self::with_time_to_live(max_capacity, SCHEMA_CACHE_TIME_TO_LIVE)
+    }
+
+    fn with_time_to_live(
+        max_capacity: u64,
+        time_to_live: std::time::Duration,
+    ) -> Self {
         Self {
-            entries: Cache::new(max_capacity),
+            entries: Cache::builder().max_capacity(max_capacity).time_to_live(time_to_live).build(),
             generations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
@@ -770,6 +781,32 @@ async fn graph_delete_row(data: serde_json::Value) -> Result<serde_json::Value, 
     }
 }
 
+/// Largest `file` or `cypher` field `/graph_query_upload` accepts: 100 MiB, the largest CSV
+/// `FalkorDB` itself loads. Larger fields are refused with 413 while they arrive, so an upload
+/// can't make the server buffer more than this.
+const MAX_UPLOAD_FIELD_BYTES: usize = 100 * 1024 * 1024;
+
+/// Reads a multipart field as UTF-8 text, refusing it with 413 once it exceeds `max_bytes`.
+#[allow(clippy::future_not_send)]
+async fn read_text_field(
+    field: &mut actix_multipart::Field,
+    name: &str,
+    max_bytes: usize,
+) -> Result<String, actix_web::Error> {
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = futures_util::stream::StreamExt::next(field).await {
+        let data = chunk.map_err(|e| actix_web::error::ErrorBadRequest(format!("Failed to read field chunk: {e}")))?;
+        if bytes.len() + data.len() > max_bytes {
+            return Err(actix_web::error::ErrorPayloadTooLarge(format!(
+                "Field '{name}' is larger than the {max_bytes}-byte upload limit"
+            )));
+        }
+        bytes.extend_from_slice(&data);
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| actix_web::error::ErrorBadRequest(format!("Invalid UTF-8 in field '{name}': {e}")))
+}
+
 #[utoipa::path(
     post,
     path = "/graph_query_upload/{graph_name}",
@@ -779,7 +816,8 @@ async fn graph_delete_row(data: serde_json::Value) -> Result<serde_json::Value, 
     request_body(content = String, description = "Multipart form data with 'file' and 'cypher' fields", content_type = "multipart/form-data"),
     responses(
         (status = 200, description = "Query executed successfully with uploaded CSV", body = String, content_type = "application/json"),
-        (status = 400, description = "Query execution failed or invalid form data", body = ErrorResponse)
+        (status = 400, description = "Query execution failed or invalid form data", body = ErrorResponse),
+        (status = 413, description = "The 'file' or 'cypher' field is larger than 100 MiB")
     )
 )]
 #[post("/graph_query_upload/{graph_name}")]
@@ -803,25 +841,21 @@ async fn graph_query_upload_endpoint(
             .content_disposition()
             .and_then(|cd| cd.get_name().map(ToString::to_string));
 
-        if let Some(field_name) = field_name {
-            // Read the field data into bytes
-            let mut bytes = actix_web::web::BytesMut::new();
-            while let Some(chunk) = futures_util::stream::StreamExt::next(&mut field).await {
-                let data =
-                    chunk.map_err(|e| actix_web::error::ErrorBadRequest(format!("Failed to read field chunk: {e}")))?;
-                bytes.extend_from_slice(&data);
+        match field_name.as_deref() {
+            Some(name @ ("file" | "cypher")) => {
+                let content = read_text_field(&mut field, name, MAX_UPLOAD_FIELD_BYTES).await?;
+                if name == "file" {
+                    csv_content = Some(content);
+                } else {
+                    cypher_query = Some(content);
+                }
             }
-
-            // Convert to string
-            let content = String::from_utf8(bytes.to_vec()).map_err(|e| {
-                actix_web::error::ErrorBadRequest(format!("Invalid UTF-8 in field '{field_name}': {e}"))
-            })?;
-
-            // Store the content based on field name
-            match field_name.as_str() {
-                "file" => csv_content = Some(content),
-                "cypher" => cypher_query = Some(content),
-                _ => tracing::warn!("Unexpected field in multipart data: {}", field_name),
+            other => {
+                // Fields this endpoint doesn't use are read and discarded without being buffered.
+                tracing::warn!("Ignoring unexpected field in multipart data: {:?}", other);
+                while let Some(chunk) = futures_util::stream::StreamExt::next(&mut field).await {
+                    chunk.map_err(|e| actix_web::error::ErrorBadRequest(format!("Failed to read field chunk: {e}")))?;
+                }
             }
         }
     }
@@ -833,7 +867,7 @@ async fn graph_query_upload_endpoint(
         cypher_query.ok_or_else(|| actix_web::error::ErrorBadRequest("Missing 'cypher' field in multipart data"))?;
 
     // Execute the query with uploaded CSV data
-    match graph_query_with_csv(&cypher_query, &graph_name, &csv_content).await {
+    match graph_query_with_csv(&cypher_query, &graph_name, csv_content).await {
         Ok(json_result) => Ok(HttpResponse::Ok().content_type("application/json").body(json_result)),
         Err(e) => Ok(HttpResponse::BadRequest().json(ErrorResponse { error: e.to_string() })),
     }
@@ -1474,18 +1508,23 @@ async fn graph_query(
     let client = build_falkordb_async_client(connection_info)
         .await
         .map_err(|e| format!("Failed to build client: {e}"))?;
-    let graph_name = graph_name.to_string();
+    let graph = graph_name.to_string();
     let query = query.to_string();
 
     // Run the FalkorDB operations in a blocking context
-    let result = tokio::task::spawn_blocking(move || {
-        execute_query_with_columns_blocking(&client, &graph_name, &query, read_only)
-    })
-    .await
-    .map_err(|e| format!("Failed to execute blocking task: {e}"))?;
+    let result =
+        tokio::task::spawn_blocking(move || execute_query_with_columns_blocking(&client, &graph, &query, read_only))
+            .await
+            .map_err(|e| format!("Failed to execute blocking task: {e}"))?;
 
     let json_result = match result {
-        Ok((columns, records)) => format_as_json_with_columns(&columns, &records),
+        Ok((columns, records, changed)) => {
+            if changed {
+                // The query may have added or removed labels, relationship types or properties.
+                AppConfig::get().schema_cache.invalidate_graph(graph_name);
+            }
+            format_as_json_with_columns(&columns, &records)
+        }
         Err(e) => {
             let error_msg = format!("Query execution failed: {e}");
             return Err(error_msg.into());
@@ -1497,7 +1536,7 @@ async fn graph_query(
 async fn graph_query_with_csv(
     query: &str,
     graph_name: &str,
-    csv_content: &str,
+    csv_content: String,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
         "graph_query_with_csv called with graph_name: {}, query: {}, csv_content length: {}",
@@ -1518,7 +1557,6 @@ async fn graph_query_with_csv(
 
     let graph_name = graph_name.to_string();
     let query = query.to_string();
-    let csv_content = csv_content.to_string();
 
     // replace filename in the query with a random uuid.
     let uuid = Uuid::new_v4().to_string();
@@ -1529,6 +1567,7 @@ async fn graph_query_with_csv(
     tracing::info!("query is: {query}");
 
     // Run the FalkorDB operations in a blocking context
+    let imported_graph = graph_name.clone();
     let result = tokio::task::spawn_blocking(move || {
         execute_query_with_csv_import_blocking(&client, &graph_name, &query, &csv_content, &filename)
     })
@@ -1536,7 +1575,11 @@ async fn graph_query_with_csv(
     .map_err(|e| format!("Failed to execute blocking task: {e}"))?;
 
     let json_result = match result {
-        Ok(records) => format_as_json(&records),
+        Ok(records) => {
+            // CSV imports exist to add data, so the graph's schema may have changed.
+            AppConfig::get().schema_cache.invalidate_graph(&imported_graph);
+            format_as_json(&records)
+        }
         Err(e) => {
             let error_msg = format!("Query execution failed: {e}");
             return Err(error_msg.into());
@@ -1626,6 +1669,7 @@ async fn graph_query_with_existing_csv(
     tracing::info!("Updated query with actual filename: {}", updated_query);
 
     // Run the FalkorDB operations in a blocking context
+    let imported_graph = graph_name.clone();
     let result = tokio::task::spawn_blocking(move || {
         execute_query_with_existing_csv_blocking(&client, &graph_name, &updated_query, &csv_filename)
     })
@@ -1633,7 +1677,11 @@ async fn graph_query_with_existing_csv(
     .map_err(|e| format!("Failed to execute blocking task: {e}"))?;
 
     let json_result = match result {
-        Ok(records) => format_as_json(&records),
+        Ok(records) => {
+            // CSV imports exist to add data, so the graph's schema may have changed.
+            AppConfig::get().schema_cache.invalidate_graph(&imported_graph);
+            format_as_json(&records)
+        }
         Err(e) => {
             let error_msg = format!("Query execution failed: {e}");
             return Err(error_msg.into());
@@ -1747,7 +1795,14 @@ async fn delete_graph(graph_name: &str) -> Result<String, Box<dyn std::error::Er
         let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Failed to create runtime: {e}"))?;
 
         rt.block_on(async {
-            // Select the graph and call delete on it
+            // GRAPH.DELETE on a missing graph (or a key that isn't a graph) is refused by the
+            // server, but the falkordb client returns that refusal as a success value. Check that
+            // the graph exists first so a wrong name is reported instead of a false success.
+            let graphs = client.list_graphs().await.map_err(|e| format!("Failed to list graphs: {e}"))?;
+            if !graphs.iter().any(|name| name == &graph_name_owned) {
+                return Err(format!("Graph '{graph_name_owned}' does not exist").into());
+            }
+
             let mut graph = client.select_graph(&graph_name_owned);
             graph.delete().await.map_err(|e| format!("Failed to delete graph: {e}"))?;
 
@@ -1767,17 +1822,19 @@ fn execute_query_blocking(
     query: &str,
     read_only: bool,
 ) -> Result<Vec<Vec<falkordb::FalkorValue>>, Box<dyn std::error::Error + Send + Sync>> {
-    execute_query_with_columns_blocking(client, graph_name, query, read_only).map(|(_columns, records)| records)
+    execute_query_with_columns_blocking(client, graph_name, query, read_only)
+        .map(|(_columns, records, _changed)| records)
 }
 
-/// Same as [`execute_query_blocking`], but also returns the column names of the result.
+/// Same as [`execute_query_blocking`], but also returns the column names of the result and
+/// whether the query changed the graph (see [`query_changed_graph`]).
 #[allow(clippy::type_complexity)]
 fn execute_query_with_columns_blocking(
     client: &falkordb::FalkorAsyncClient,
     graph_name: &str,
     query: &str,
     read_only: bool,
-) -> Result<(Vec<String>, Vec<Vec<falkordb::FalkorValue>>), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Vec<String>, Vec<Vec<falkordb::FalkorValue>>, bool), Box<dyn std::error::Error + Send + Sync>> {
     // Create a new Tokio runtime for this blocking operation
     let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Failed to create runtime: {e}"))?;
 
@@ -1790,7 +1847,25 @@ fn execute_query_with_columns_blocking(
         };
 
         let columns = query_result.header.to_vec();
-        Ok((columns, rows_lossy(query_result.data)))
+        let changed = query_changed_graph(&query_result.stats);
+        Ok((columns, rows_lossy(query_result.data), changed))
+    })
+}
+
+/// Whether a query changed the graph, judged from `FalkorDB`'s statistics for it.
+///
+/// Every statistic except the timing and plan-cache ones counts a change ("Nodes created: 1",
+/// "Labels added: 1", "Properties set: 2", ...), so any non-zero one means the graph, and
+/// possibly its schema, changed.
+fn query_changed_graph(stats: &[String]) -> bool {
+    stats.iter().any(|stat| {
+        let Some((name, value)) = stat.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        let is_change_counter =
+            !name.eq_ignore_ascii_case("Cached execution") && !name.to_ascii_lowercase().contains("execution time");
+        is_change_counter && value.trim().parse::<f64>().is_ok_and(|count| count != 0.0)
     })
 }
 
@@ -2824,5 +2899,86 @@ mod tests {
         cache.invalidate_graph("g");
 
         assert!(cache.insert_if_current("falkor://a:6379", "other", generation, "o".to_string()));
+    }
+
+    // -- Upload fields are size-limited while they arrive (#22)
+
+    #[allow(clippy::future_not_send)]
+    async fn read_first_field_with_limit(
+        body: &'static str,
+        max_bytes: usize,
+    ) -> actix_web::http::StatusCode {
+        use actix_web::{App, HttpResponse, test, web};
+
+        #[allow(clippy::future_not_send)]
+        async fn handler(
+            mut payload: Multipart,
+            max_bytes: web::Data<usize>,
+        ) -> HttpResponse {
+            let mut field = futures_util::stream::StreamExt::next(&mut payload).await.unwrap().unwrap();
+            match read_text_field(&mut field, "file", **max_bytes).await {
+                Ok(text) => HttpResponse::Ok().body(text),
+                Err(error) => error.as_response_error().error_response(),
+            }
+        }
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(max_bytes))
+                .route("/", web::post().to(handler)),
+        )
+        .await;
+        let request = test::TestRequest::post()
+            .uri("/")
+            .insert_header(("content-type", "multipart/form-data; boundary=B"))
+            .set_payload(format!(
+                "--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{body}\r\n--B--\r\n"
+            ))
+            .to_request();
+        test::call_service(&app, request).await.status()
+    }
+
+    #[actix_web::test]
+    async fn upload_fields_within_the_limit_are_read() {
+        assert_eq!(
+            read_first_field_with_limit("0123456789", 10).await,
+            actix_web::http::StatusCode::OK
+        );
+    }
+
+    #[actix_web::test]
+    async fn upload_fields_over_the_limit_are_refused_with_413() {
+        assert_eq!(
+            read_first_field_with_limit("0123456789X", 10).await,
+            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+    // -- The schema cache follows writes (#23)
+
+    #[test]
+    fn query_changed_graph_detects_writes_from_falkordb_statistics() {
+        let stats = |lines: &[&str]| lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(query_changed_graph(&stats(&[
+            "Labels added: 1",
+            "Nodes created: 1",
+            "Query internal execution time: 0.2 milliseconds"
+        ])));
+        assert!(query_changed_graph(&stats(&["Properties set: 2"])));
+        assert!(query_changed_graph(&stats(&["Nodes deleted: 3"])));
+        assert!(!query_changed_graph(&stats(&[
+            "Cached execution: 1",
+            "Query internal execution time: 0.1 milliseconds"
+        ])));
+        assert!(!query_changed_graph(&stats(&["Nodes created: 0"])));
+        assert!(!query_changed_graph(&[]));
+    }
+
+    #[test]
+    fn cached_schemas_expire() {
+        let cache = SchemaCache::with_time_to_live(10, std::time::Duration::from_millis(50));
+        insert(&cache, "falkor://a:6379", "g", "schema");
+        assert_eq!(cache.get("falkor://a:6379", "g").as_deref(), Some("schema"));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(cache.get("falkor://a:6379", "g"), None);
     }
 }
