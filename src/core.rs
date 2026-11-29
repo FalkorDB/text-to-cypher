@@ -1187,4 +1187,49 @@ mod tests {
         let error = client.list_all_models().await.expect_err("nothing listens on port 1");
         assert!(error.to_string().contains("Ollama"), "{error}");
     }
+
+    /// Starts a server on localhost that answers both model-list protocols: Ollama's
+    /// `/api/tags` and the OpenAI-compatible `/models`, each with one model.
+    async fn serve_both_model_protocols() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = vec![0_u8; 4096];
+                    let read = socket.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]);
+                    let body = if request.contains("/api/tags") {
+                        serde_json::json!({"models": [{"name": "llama3:8b", "model": "llama3:8b"}]})
+                    } else {
+                        serde_json::json!({"object": "list", "data": [{"id": "llama3:8b", "object": "model"}]})
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{address}/")
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_speaking_both_protocols_is_listed_once() {
+        let endpoint = serve_both_model_protocols().await;
+        let client =
+            crate::TextToCypherClient::new("llama3", "k", "falkor://127.0.0.1:6379").with_llm_endpoint(endpoint);
+        let all = client.list_all_models().await.unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(
+            all.get(&AdapterKind::Ollama),
+            Some(&vec!["llama3:8b".to_string()]),
+            "{all:?}"
+        );
+    }
 }
