@@ -204,6 +204,7 @@ impl UdfCatalog {
                 .to_string(),
         );
 
+        let header_lines = lines.len();
         let mut libraries: Vec<&UdfLibrary> = self.libraries.iter().filter(|lib| !lib.functions.is_empty()).collect();
         libraries.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -245,6 +246,10 @@ impl UdfCatalog {
             }
         }
 
+        // Every name was left out: no section, rather than instructions about an empty list.
+        if lines.len() == header_lines {
+            return String::new();
+        }
         lines.join("\n")
     }
 
@@ -660,5 +665,11 @@ mod tests {
             !rendered.contains("my fn") && !rendered.contains("my\nfn"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn render_is_empty_when_no_function_can_be_listed() {
+        assert_eq!(render_one("lib", "bad\nname"), "");
+        assert_eq!(render_one("bad\nlib", "f"), "");
     }
 }
