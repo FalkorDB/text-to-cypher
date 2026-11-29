@@ -80,11 +80,15 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
     };
 
     // The open fence's character and length; a fence closes on the same character, at least as long.
-    let mut fence: Option<(char, usize)> = None;
+    // The open fence's character, length and indentation.
+    let mut fence: Option<(char, usize, usize)> = None;
     // Whether the previous line left a paragraph open. Indented code can't interrupt a paragraph
     // (an indented line there is a continuation of the text), but it may follow a blank line or
     // a heading.
     let mut paragraph_open = false;
+    // Whether the text being read belongs to a list item (`- ...`, `1. ...`), whose content is
+    // indented: there a fence may be indented four or more columns.
+    let mut in_list_item = false;
     for line in content.lines() {
         let trimmed = line.trim_start();
         // Indentation in columns; a tab advances to the next multiple of four.
@@ -99,9 +103,13 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
             (run >= 3).then_some((c, run, blank_after))
         });
 
-        if let Some((open_char, open_len)) = fence {
-            // A closing fence may be indented, as fences inside list items are.
-            if fence_marker.is_some_and(|(c, len, blank_after)| c == open_char && len >= open_len && blank_after) {
+        if let Some((open_char, open_len, open_indent)) = fence {
+            // A closer matches the opener and sits less than four columns deeper than it; deeper,
+            // it is code inside the block.
+            let closes = fence_marker.is_some_and(|(c, len, blank_after)| {
+                c == open_char && len >= open_len && blank_after && indent < open_indent + 4
+            });
+            if closes {
                 fence = None;
             } else if has_write_clause(line) {
                 return true;
@@ -110,24 +118,40 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
             continue;
         }
 
-        // A fence opens when indented fewer than four columns, or deeper right after a line of text
-        // such as a list item (`1. Example:`), where the indentation belongs to the item. Alone,
-        // four columns make it indented code.
-        if let Some((c, len, _)) = fence_marker.filter(|_| indent < 4 || paragraph_open) {
-            fence = Some((c, len));
+        // A fence opens when indented fewer than four columns, or deeper inside a list item, where
+        // the indentation belongs to the item. Otherwise four columns make it indented code (or,
+        // after a paragraph, a continuation of the text).
+        if let Some((c, len, _)) = fence_marker.filter(|_| indent < 4 || in_list_item) {
+            fence = Some((c, len, indent));
             paragraph_open = false;
         } else if trimmed.is_empty() {
+            // A list item continues across blank lines; a paragraph doesn't.
             paragraph_open = false;
-        } else if indent >= 4 && !paragraph_open {
-            if has_write_clause(line) {
+        } else if indent >= 4 {
+            // Indented code, unless it continues the open paragraph (or list item).
+            if !paragraph_open && has_write_clause(line) {
                 return true;
             }
         } else {
             // Text: a heading doesn't leave a paragraph open, anything else does.
             paragraph_open = !trimmed.starts_with('#');
+            in_list_item = is_list_item(trimmed);
         }
     }
     false
+}
+
+/// Whether a line (without its indentation) starts a Markdown list item: `-`, `*` or `+`, or a
+/// number followed by `.` or `)`, then a space.
+fn is_list_item(trimmed: &str) -> bool {
+    let after_marker = trimmed.strip_prefix(['-', '*', '+']).or_else(|| {
+        let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+        (1..=9)
+            .contains(&digits)
+            .then(|| trimmed[digits..].strip_prefix(['.', ')']))
+            .flatten()
+    });
+    after_marker.is_some_and(|rest| rest.starts_with([' ', '\t']))
 }
 
 /// Parse the embedded skills into a map keyed by stable ID.
@@ -296,5 +320,29 @@ mod tests {
         assert!(!teaches_write_cypher(
             "Some prose about CREATE\n    continued here, not code.\n"
         ));
+    }
+
+    // -- Closers can't be indented code; the indented-fence exception is for list items only
+
+    #[test]
+    fn a_closer_indented_four_columns_deeper_is_code() {
+        assert!(teaches_write_cypher("~~~\n    ~~~\nCREATE (n)\n~~~\n"));
+        assert!(teaches_write_cypher("```\n        ```\nMATCH (n) DELETE n\n```\n"));
+    }
+
+    #[test]
+    fn indented_fences_after_prose_are_not_fences() {
+        assert!(!teaches_write_cypher(
+            "Some prose\n    ~~~\nNote: SET is not allowed.\n"
+        ));
+        assert!(teaches_write_cypher(
+            "1. Example:\n\n    ```cypher\n    CREATE (n:X)\n    ```\n"
+        ));
+        for item in ["- item", "* item", "+ item", "12. item", "3) item"] {
+            assert!(is_list_item(item), "{item}");
+        }
+        for text in ["-item", "1.5 percent", "Note: x", "#1 rule"] {
+            assert!(!is_list_item(text), "{text}");
+        }
     }
 }
