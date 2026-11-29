@@ -205,6 +205,11 @@ docker run -p 6379:6379 -p 3000:3000 -p 9090:9090 -p 4001:4001 \
   falkordb/text-to-cypher:latest
 ```
 
+> **Stopping the container:** FalkorDB saves its data when it shuts down, and the image gives it
+> up to 60 seconds to finish. `docker stop` only waits 10 seconds by default before killing the
+> container, so for data you want to keep, run it with a longer stop timeout:
+> `docker run --stop-timeout 70 …` (or `docker stop -t 70 <container>`).
+
 ### Available Services
 
 Once running, access the services at:
