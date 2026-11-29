@@ -1795,7 +1795,14 @@ async fn delete_graph(graph_name: &str) -> Result<String, Box<dyn std::error::Er
         let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Failed to create runtime: {e}"))?;
 
         rt.block_on(async {
-            // Select the graph and call delete on it
+            // GRAPH.DELETE on a missing graph (or a key that isn't a graph) is refused by the
+            // server, but the falkordb client returns that refusal as a success value. Check that
+            // the graph exists first so a wrong name is reported instead of a false success.
+            let graphs = client.list_graphs().await.map_err(|e| format!("Failed to list graphs: {e}"))?;
+            if !graphs.iter().any(|name| name == &graph_name_owned) {
+                return Err(format!("Graph '{graph_name_owned}' does not exist").into());
+            }
+
             let mut graph = client.select_graph(&graph_name_owned);
             graph.delete().await.map_err(|e| format!("Failed to delete graph: {e}"))?;
 
