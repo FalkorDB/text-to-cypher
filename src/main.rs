@@ -495,6 +495,10 @@ fn create_snowflake_error_response(error_message: &str) -> HttpResponse {
     HttpResponse::BadRequest().json(error_response)
 }
 
+/// How long a discovered schema is reused. Writes made through this server clear it at once;
+/// this bounds how long changes made by other clients stay invisible.
+const SCHEMA_CACHE_TIME_TO_LIVE: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Discovered schemas keyed by (`FalkorDB` connection, graph name).
 ///
 /// Every graph has a generation that each invalidation bumps. A load records the generation
@@ -510,8 +514,15 @@ struct SchemaCache {
 
 impl SchemaCache {
     fn new(max_capacity: u64) -> Self {
+        Self::with_time_to_live(max_capacity, SCHEMA_CACHE_TIME_TO_LIVE)
+    }
+
+    fn with_time_to_live(
+        max_capacity: u64,
+        time_to_live: std::time::Duration,
+    ) -> Self {
         Self {
-            entries: Cache::new(max_capacity),
+            entries: Cache::builder().max_capacity(max_capacity).time_to_live(time_to_live).build(),
             generations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
@@ -1497,18 +1508,23 @@ async fn graph_query(
     let client = build_falkordb_async_client(connection_info)
         .await
         .map_err(|e| format!("Failed to build client: {e}"))?;
-    let graph_name = graph_name.to_string();
+    let graph = graph_name.to_string();
     let query = query.to_string();
 
     // Run the FalkorDB operations in a blocking context
-    let result = tokio::task::spawn_blocking(move || {
-        execute_query_with_columns_blocking(&client, &graph_name, &query, read_only)
-    })
-    .await
-    .map_err(|e| format!("Failed to execute blocking task: {e}"))?;
+    let result =
+        tokio::task::spawn_blocking(move || execute_query_with_columns_blocking(&client, &graph, &query, read_only))
+            .await
+            .map_err(|e| format!("Failed to execute blocking task: {e}"))?;
 
     let json_result = match result {
-        Ok((columns, records)) => format_as_json_with_columns(&columns, &records),
+        Ok((columns, records, changed)) => {
+            if changed {
+                // The query may have added or removed labels, relationship types or properties.
+                AppConfig::get().schema_cache.invalidate_graph(graph_name);
+            }
+            format_as_json_with_columns(&columns, &records)
+        }
         Err(e) => {
             let error_msg = format!("Query execution failed: {e}");
             return Err(error_msg.into());
@@ -1551,6 +1567,7 @@ async fn graph_query_with_csv(
     tracing::info!("query is: {query}");
 
     // Run the FalkorDB operations in a blocking context
+    let imported_graph = graph_name.clone();
     let result = tokio::task::spawn_blocking(move || {
         execute_query_with_csv_import_blocking(&client, &graph_name, &query, &csv_content, &filename)
     })
@@ -1558,7 +1575,11 @@ async fn graph_query_with_csv(
     .map_err(|e| format!("Failed to execute blocking task: {e}"))?;
 
     let json_result = match result {
-        Ok(records) => format_as_json(&records),
+        Ok(records) => {
+            // CSV imports exist to add data, so the graph's schema may have changed.
+            AppConfig::get().schema_cache.invalidate_graph(&imported_graph);
+            format_as_json(&records)
+        }
         Err(e) => {
             let error_msg = format!("Query execution failed: {e}");
             return Err(error_msg.into());
@@ -1648,6 +1669,7 @@ async fn graph_query_with_existing_csv(
     tracing::info!("Updated query with actual filename: {}", updated_query);
 
     // Run the FalkorDB operations in a blocking context
+    let imported_graph = graph_name.clone();
     let result = tokio::task::spawn_blocking(move || {
         execute_query_with_existing_csv_blocking(&client, &graph_name, &updated_query, &csv_filename)
     })
@@ -1655,7 +1677,11 @@ async fn graph_query_with_existing_csv(
     .map_err(|e| format!("Failed to execute blocking task: {e}"))?;
 
     let json_result = match result {
-        Ok(records) => format_as_json(&records),
+        Ok(records) => {
+            // CSV imports exist to add data, so the graph's schema may have changed.
+            AppConfig::get().schema_cache.invalidate_graph(&imported_graph);
+            format_as_json(&records)
+        }
         Err(e) => {
             let error_msg = format!("Query execution failed: {e}");
             return Err(error_msg.into());
@@ -1789,17 +1815,19 @@ fn execute_query_blocking(
     query: &str,
     read_only: bool,
 ) -> Result<Vec<Vec<falkordb::FalkorValue>>, Box<dyn std::error::Error + Send + Sync>> {
-    execute_query_with_columns_blocking(client, graph_name, query, read_only).map(|(_columns, records)| records)
+    execute_query_with_columns_blocking(client, graph_name, query, read_only)
+        .map(|(_columns, records, _changed)| records)
 }
 
-/// Same as [`execute_query_blocking`], but also returns the column names of the result.
+/// Same as [`execute_query_blocking`], but also returns the column names of the result and
+/// whether the query changed the graph (see [`query_changed_graph`]).
 #[allow(clippy::type_complexity)]
 fn execute_query_with_columns_blocking(
     client: &falkordb::FalkorAsyncClient,
     graph_name: &str,
     query: &str,
     read_only: bool,
-) -> Result<(Vec<String>, Vec<Vec<falkordb::FalkorValue>>), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Vec<String>, Vec<Vec<falkordb::FalkorValue>>, bool), Box<dyn std::error::Error + Send + Sync>> {
     // Create a new Tokio runtime for this blocking operation
     let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Failed to create runtime: {e}"))?;
 
@@ -1812,7 +1840,25 @@ fn execute_query_with_columns_blocking(
         };
 
         let columns = query_result.header.to_vec();
-        Ok((columns, rows_lossy(query_result.data)))
+        let changed = query_changed_graph(&query_result.stats);
+        Ok((columns, rows_lossy(query_result.data), changed))
+    })
+}
+
+/// Whether a query changed the graph, judged from `FalkorDB`'s statistics for it.
+///
+/// Every statistic except the timing and plan-cache ones counts a change ("Nodes created: 1",
+/// "Labels added: 1", "Properties set: 2", ...), so any non-zero one means the graph, and
+/// possibly its schema, changed.
+fn query_changed_graph(stats: &[String]) -> bool {
+    stats.iter().any(|stat| {
+        let Some((name, value)) = stat.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        let is_change_counter =
+            !name.eq_ignore_ascii_case("Cached execution") && !name.to_ascii_lowercase().contains("execution time");
+        is_change_counter && value.trim().parse::<f64>().is_ok_and(|count| count != 0.0)
     })
 }
 
@@ -2899,5 +2945,33 @@ mod tests {
             read_first_field_with_limit("0123456789X", 10).await,
             actix_web::http::StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+    // -- The schema cache follows writes (#23)
+
+    #[test]
+    fn query_changed_graph_detects_writes_from_falkordb_statistics() {
+        let stats = |lines: &[&str]| lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(query_changed_graph(&stats(&[
+            "Labels added: 1",
+            "Nodes created: 1",
+            "Query internal execution time: 0.2 milliseconds"
+        ])));
+        assert!(query_changed_graph(&stats(&["Properties set: 2"])));
+        assert!(query_changed_graph(&stats(&["Nodes deleted: 3"])));
+        assert!(!query_changed_graph(&stats(&[
+            "Cached execution: 1",
+            "Query internal execution time: 0.1 milliseconds"
+        ])));
+        assert!(!query_changed_graph(&stats(&["Nodes created: 0"])));
+        assert!(!query_changed_graph(&[]));
+    }
+
+    #[test]
+    fn cached_schemas_expire() {
+        let cache = SchemaCache::with_time_to_live(10, std::time::Duration::from_millis(50));
+        insert(&cache, "falkor://a:6379", "g", "schema");
+        assert_eq!(cache.get("falkor://a:6379", "g").as_deref(), Some("schema"));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(cache.get("falkor://a:6379", "g"), None);
     }
 }
