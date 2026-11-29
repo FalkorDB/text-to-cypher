@@ -284,7 +284,7 @@ The application supports flexible configuration via environment variables or `.e
 
 ### Core Settings
 
-- `DEFAULT_MODEL`: Default AI model to use (e.g., "openai:gpt-4")
+- `DEFAULT_MODEL`: Default AI model to use (e.g., "openai::gpt-4o-mini"; the single-colon form "openai:gpt-4o-mini" is accepted too)
 - `DEFAULT_KEY`: Default API key for the AI service
 
 ### Port Configuration
@@ -428,7 +428,7 @@ docker logs -f text-to-cypher-stack
 
 Configure the application using environment variables or `.env` file:
 
-- `DEFAULT_MODEL`: Default AI model (e.g., "gpt-4o-mini", "anthropic:claude-3")
+- `DEFAULT_MODEL`: Default AI model (e.g., "gpt-4o-mini", "anthropic::claude-3-5-haiku-latest"; "anthropic:claude-3-5-haiku-latest" is accepted too)
 - `DEFAULT_KEY`: Default API key for the AI service
 - `FALKORDB_CONNECTION`: FalkorDB connection URL (default: "falkor://127.0.0.1:6379")
 - `SKILLS_DIR`: Path to Cypher skills directory (default: `/app/skills` in Docker, see [Dynamic Cypher Skills](#dynamic-cypher-skills))
