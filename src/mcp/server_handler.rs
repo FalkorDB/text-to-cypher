@@ -55,7 +55,7 @@ impl ServerHandler for MyServerHandler {
                 let resources: Vec<Resource> = graphs
                     .into_iter()
                     .map(|graph_name| Resource {
-                        uri: format!("falkordb://graph/{graph_name}"),
+                        uri: graph_resource_uri(&graph_name),
                         name: format!("Graph: {graph_name}"),
                         description: Some(format!("FalkorDB graph database: {graph_name}")),
                         mime_type: Some("application/json".to_string()),
@@ -87,8 +87,8 @@ impl ServerHandler for MyServerHandler {
         tracing::info!("Handling Read Resource Request for URI: {}", request.params.uri);
 
         // Parse the URI to extract graph name
-        if let Some(graph_name) = request.params.uri.strip_prefix("falkordb://graph/") {
-            match get_graph_schema_via_api(&self.rest_base_url, graph_name).await {
+        if let Some(graph_name) = graph_name_from_resource_uri(&request.params.uri) {
+            match get_graph_schema_via_api(&self.rest_base_url, &graph_name).await {
                 Ok(schema_info) => {
                     let text_content = TextResourceContents {
                         uri: request.params.uri,
@@ -459,6 +459,62 @@ async fn get_falkordb_graphs(rest_base_url: &str) -> Result<Vec<String>, Box<dyn
     }
 }
 
+const GRAPH_RESOURCE_PREFIX: &str = "falkordb://graph/";
+
+/// The MCP resource URI of a graph. The name is percent-encoded so names containing `/`, `?`,
+/// `#`, `%` or spaces still form one valid URI that maps back to the same graph.
+fn graph_resource_uri(graph_name: &str) -> String {
+    let mut uri = String::from(GRAPH_RESOURCE_PREFIX);
+    for byte in graph_name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            uri.push('%');
+            uri.push(char::from(HEX[usize::from(byte >> 4)]));
+            uri.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    uri
+}
+
+/// The graph name in a `falkordb://graph/{name}` resource URI, percent-decoded. URIs written
+/// by hand with a plain name still work, since a name without `%` decodes to itself.
+fn graph_name_from_resource_uri(uri: &str) -> Option<String> {
+    let encoded = uri.strip_prefix(GRAPH_RESOURCE_PREFIX)?.as_bytes();
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < encoded.len() {
+        let hex_byte = (encoded[i] == b'%')
+            .then(|| encoded.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if let Some(byte) = hex_byte {
+            decoded.push(byte);
+            i += 3;
+        } else {
+            decoded.push(encoded[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The REST `/get_schema/{graph_name}` URL, with the graph name encoded as one path segment
+/// so `?`, `#` and `/` in it can't turn into a query string, a fragment or another path.
+fn get_schema_url(
+    rest_base_url: &str,
+    graph_name: &str,
+) -> Result<reqwest::Url, Box<dyn std::error::Error + Send + Sync>> {
+    let mut url = reqwest::Url::parse(rest_base_url).map_err(|e| format!("Invalid REST base URL: {e}"))?;
+    url.path_segments_mut()
+        .map_err(|()| format!("Invalid REST base URL: {rest_base_url}"))?
+        .pop_if_empty()
+        .extend(["get_schema", graph_name]);
+    Ok(url)
+}
+
 // Helper function to get schema information for a specific graph via REST API
 async fn get_graph_schema_via_api(
     rest_base_url: &str,
@@ -467,7 +523,7 @@ async fn get_graph_schema_via_api(
     // Call the local REST API endpoint
     let client = reqwest::Client::new();
     let response = client
-        .get(format!("{rest_base_url}/get_schema/{graph_name}"))
+        .get(get_schema_url(rest_base_url, graph_name)?)
         .send()
         .await
         .map_err(|e| format!("Failed to call get_schema API: {e}"))?;
@@ -577,5 +633,47 @@ mod tests {
 
         let clamped = assemble(&[r#"{"Result":"An answer."}"#, r#"{"Confidence":250}"#]);
         assert!(clamped.contains("Confidence: 100%"));
+    }
+
+    // -- Graph names are encoded in resource URIs and REST URLs (#3)
+
+    #[test]
+    fn graph_resource_uris_round_trip_any_graph_name() {
+        for name in ["sales", "sales?x", "a#b", "a/b", "my graph", "100%", "Ünï", "x%3Fy"] {
+            let uri = graph_resource_uri(name);
+            assert!(
+                !uri[GRAPH_RESOURCE_PREFIX.len()..].contains(['?', '#', '/', ' ']),
+                "{uri}"
+            );
+            assert_eq!(graph_name_from_resource_uri(&uri).as_deref(), Some(name), "{uri}");
+        }
+        assert_eq!(graph_resource_uri("sales"), "falkordb://graph/sales");
+        assert_eq!(graph_resource_uri("sales?x"), "falkordb://graph/sales%3Fx");
+    }
+
+    #[test]
+    fn hand_written_resource_uris_still_work() {
+        assert_eq!(
+            graph_name_from_resource_uri("falkordb://graph/sales").as_deref(),
+            Some("sales")
+        );
+        assert_eq!(
+            graph_name_from_resource_uri("falkordb://graph/50%").as_deref(),
+            Some("50%")
+        );
+        assert_eq!(graph_name_from_resource_uri("other://graph/sales"), None);
+    }
+
+    #[test]
+    fn get_schema_url_keeps_the_graph_name_in_one_path_segment() {
+        let url = |name| get_schema_url("http://127.0.0.1:8080", name).unwrap().to_string();
+        assert_eq!(url("sales"), "http://127.0.0.1:8080/get_schema/sales");
+        assert_eq!(url("sales?x"), "http://127.0.0.1:8080/get_schema/sales%3Fx");
+        assert_eq!(url("a#b"), "http://127.0.0.1:8080/get_schema/a%23b");
+        assert_eq!(url("a/b"), "http://127.0.0.1:8080/get_schema/a%2Fb");
+        assert_eq!(
+            get_schema_url("http://127.0.0.1:8080/", "g").unwrap().to_string(),
+            "http://127.0.0.1:8080/get_schema/g"
+        );
     }
 }
