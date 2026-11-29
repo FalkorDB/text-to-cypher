@@ -472,26 +472,37 @@ fn is_word_boundary(
         .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
 }
 
+/// Cuts an explanation the model appended after the query (`... RETURN n Note: ...`).
+///
+/// A marker only counts in executable code at nesting depth 0: the same words are legal
+/// inside the query, as a map key (`{note: 'vip'}`) or inside a string (`'Release Note: v2'`).
 fn strip_explanation_suffix(query: &str) -> &str {
-    [
-        "\nExplanation:",
-        "\nNote:",
-        "\nRationale:",
-        " Explanation:",
-        " Note:",
-        " Rationale:",
-    ]
-    .iter()
-    .filter_map(|marker| find_case_insensitive(query, marker))
-    .min()
-    .map_or(query, |index| &query[..index])
-}
+    let lower = query.to_ascii_lowercase();
+    let regions = regions(query);
+    let mut depth_before = Vec::with_capacity(query.len());
+    let mut depth = 0_i32;
+    for (byte, region) in query.bytes().zip(&regions) {
+        depth_before.push(depth);
+        if *region == Region::Code {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
 
-fn find_case_insensitive(
-    haystack: &str,
-    needle: &str,
-) -> Option<usize> {
-    haystack.to_ascii_lowercase().find(&needle.to_ascii_lowercase())
+    ["explanation:", "note:", "rationale:"]
+        .iter()
+        .flat_map(|marker| lower.match_indices(marker).map(|(index, _)| index))
+        .filter(|&index| {
+            index > 0
+                && matches!(query.as_bytes()[index - 1], b' ' | b'\n' | b'\t' | b'\r')
+                && regions[index] == Region::Code
+                && depth_before[index] <= 0
+        })
+        .min()
+        .map_or(query, |index| &query[..index - 1])
 }
 
 /// Executes a Cypher query against the graph database
@@ -1128,6 +1139,32 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("MATCH (n) /* every\nnode */\nRETURN n"),
             "MATCH (n) /* every node */ RETURN n"
+        );
+    }
+
+    // -- Explanation markers are only cut outside the query itself (#2)
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_note_as_a_map_key() {
+        let query = "MATCH (p:Person { note: 'vip' }) RETURN p";
+        assert_eq!(clean_generated_cypher_response(query), query);
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_markers_inside_strings() {
+        let query = "MATCH (r:Release) WHERE r.title CONTAINS 'Release Note: v2' RETURN r";
+        assert_eq!(clean_generated_cypher_response(query), query);
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_still_strips_trailing_notes() {
+        assert_eq!(
+            clean_generated_cypher_response("MATCH (p:Person { note: 'vip' }) RETURN p Note: returns VIPs"),
+            "MATCH (p:Person { note: 'vip' }) RETURN p"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("MATCH (n) RETURN n\nRationale: all nodes"),
+            "MATCH (n) RETURN n"
         );
     }
 }
