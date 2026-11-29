@@ -5,7 +5,7 @@ show_usage() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "OPTIONS:"
-    echo "  --version VERSION       Set the version tag (default: v0.1.0-alpha.1)"
+    echo "  --version VERSION       Set the release tag to package, e.g. v0.3.1 (default: latest release)"
     echo "  --platforms PLATFORMS   Set target platforms (default: linux/amd64,linux/arm64; local --load uses the first platform)"
     echo "  --skills-ref REF        FalkorDB/skills ref to bake in (default: main for local builds; --push requires full commit SHA)"
     echo "  --image-name NAME       Set image name (default: text-to-cypher)"
@@ -22,7 +22,7 @@ show_usage() {
 }
 
 # Default values
-VERSION="v0.1.0-alpha.1"
+VERSION="latest"
 PLATFORMS="linux/amd64,linux/arm64"
 SKILLS_REF="main"
 SKILLS_REF_EXPLICIT=false

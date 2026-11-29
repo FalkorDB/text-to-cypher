@@ -88,7 +88,7 @@ run: _ensure-skills
 # ── Docker ────────────────────────────────────────────────────────────────────
 
 # Build Docker image locally
-docker-build version="v0.1.0-alpha.1" skills_ref="main":
+docker-build version="latest" skills_ref="main":
     ./docker-build.sh --version {{version}} --skills-ref {{skills_ref}} --local
 
 # Build Docker image and push to registry with a pinned skills commit SHA

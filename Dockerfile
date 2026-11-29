@@ -2,7 +2,8 @@
 FROM alpine:3.22 AS downloader
 
 # Arguments for the release version and target platform
-ARG VERSION=v0.1.0-alpha.1
+# Release tag to download (for example v0.3.1); "latest" means the newest published release.
+ARG VERSION=latest
 ARG TARGETPLATFORM
 ARG TARGETOS=linux
 ARG TARGETARCH
@@ -27,6 +28,11 @@ RUN set -eu; \
     rm -rf /tmp/skills.tar.gz /tmp/skills-extract && \
     echo "✅ Downloaded $(ls /tmp/cypher-skills | wc -l) skills"
 
+# Docker caches RUN steps by their text, not by what they download, so a VERSION=latest build
+# would keep using the binary of the release it first saw. ADD fetches this small file on every
+# build and changes the cache key whenever a new release is published.
+ADD https://github.com/FalkorDB/text-to-cypher/releases/latest/download/checksums.txt /tmp/latest-release-checksums.txt
+
 # Download the appropriate binary based on target architecture with retry logic
 RUN echo "Downloading text-to-cypher ${VERSION} for ${TARGETPLATFORM} (${TARGETOS}/${TARGETARCH})" && \
     case "${TARGETARCH}" in \
@@ -34,7 +40,11 @@ RUN echo "Downloading text-to-cypher ${VERSION} for ${TARGETPLATFORM} (${TARGETO
       "arm64") export RUST_ARCH="aarch64-musl" ;; \
       *) echo "Unsupported architecture: ${TARGETARCH}" && exit 1 ;; \
     esac && \
-    DOWNLOAD_URL="https://github.com/FalkorDB/text-to-cypher/releases/download/${VERSION}/text-to-cypher-linux-${RUST_ARCH}.tar.gz" && \
+    if [ "${VERSION}" = "latest" ]; then \
+      DOWNLOAD_URL="https://github.com/FalkorDB/text-to-cypher/releases/latest/download/text-to-cypher-linux-${RUST_ARCH}.tar.gz"; \
+    else \
+      DOWNLOAD_URL="https://github.com/FalkorDB/text-to-cypher/releases/download/${VERSION}/text-to-cypher-linux-${RUST_ARCH}.tar.gz"; \
+    fi && \
     echo "Download URL: ${DOWNLOAD_URL}" && \
     for i in 1 2 3 4 5; do \
       echo "Download attempt $i/5..." && \
