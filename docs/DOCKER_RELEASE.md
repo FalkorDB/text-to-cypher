@@ -50,6 +50,10 @@ on:
 The Dockerfile downloads pre-built binaries from the GitHub release:
 ```dockerfile
 ARG VERSION=latest   # or a release tag such as v0.3.1
+# VERSION=latest -> the newest published release
+wget -O /tmp/text-to-cypher.tar.gz \
+  "https://github.com/FalkorDB/text-to-cypher/releases/latest/download/text-to-cypher-linux-${RUST_ARCH}.tar.gz"
+# VERSION=<tag>  -> that release
 wget -O /tmp/text-to-cypher.tar.gz \
   "https://github.com/FalkorDB/text-to-cypher/releases/download/${VERSION}/text-to-cypher-linux-${RUST_ARCH}.tar.gz"
 ```
