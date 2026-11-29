@@ -134,6 +134,11 @@ cargo run --example list_client_models --no-default-features
 > with a curated list still return their well-known models even when no API key is
 > configured. The curated catalog is intentionally small and high-confidence — update it
 > when adding support for newer models.
+>
+> With a custom endpoint (`with_llm_endpoint`, for example LM Studio, vLLM or a local
+> Ollama), the result is exactly the models that endpoint serves, listed under the
+> provider of the client's model. The curated catalog is not mixed in, and an error is
+> returned if the endpoint can't be reached.
 
 There is also a lower-level [`list_models` example](examples/list_models.rs) that calls
 the `core::list_adapter_models` / `core::list_all_models` functions directly:
