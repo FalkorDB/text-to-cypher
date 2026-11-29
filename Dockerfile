@@ -28,6 +28,11 @@ RUN set -eu; \
     rm -rf /tmp/skills.tar.gz /tmp/skills-extract && \
     echo "✅ Downloaded $(ls /tmp/cypher-skills | wc -l) skills"
 
+# Docker caches RUN steps by their text, not by what they download, so a VERSION=latest build
+# would keep using the binary of the release it first saw. ADD fetches this small file on every
+# build and changes the cache key whenever a new release is published.
+ADD https://github.com/FalkorDB/text-to-cypher/releases/latest/download/checksums.txt /tmp/latest-release-checksums.txt
+
 # Download the appropriate binary based on target architecture with retry logic
 RUN echo "Downloading text-to-cypher ${VERSION} for ${TARGETPLATFORM} (${TARGETOS}/${TARGETARCH})" && \
     case "${TARGETARCH}" in \
