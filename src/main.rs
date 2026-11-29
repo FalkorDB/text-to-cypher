@@ -770,6 +770,32 @@ async fn graph_delete_row(data: serde_json::Value) -> Result<serde_json::Value, 
     }
 }
 
+/// Largest `file` or `cypher` field `/graph_query_upload` accepts: 100 MiB, the largest CSV
+/// `FalkorDB` itself loads. Larger fields are refused with 413 while they arrive, so an upload
+/// can't make the server buffer more than this.
+const MAX_UPLOAD_FIELD_BYTES: usize = 100 * 1024 * 1024;
+
+/// Reads a multipart field as UTF-8 text, refusing it with 413 once it exceeds `max_bytes`.
+#[allow(clippy::future_not_send)]
+async fn read_text_field(
+    field: &mut actix_multipart::Field,
+    name: &str,
+    max_bytes: usize,
+) -> Result<String, actix_web::Error> {
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = futures_util::stream::StreamExt::next(field).await {
+        let data = chunk.map_err(|e| actix_web::error::ErrorBadRequest(format!("Failed to read field chunk: {e}")))?;
+        if bytes.len() + data.len() > max_bytes {
+            return Err(actix_web::error::ErrorPayloadTooLarge(format!(
+                "Field '{name}' is larger than the {max_bytes}-byte upload limit"
+            )));
+        }
+        bytes.extend_from_slice(&data);
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| actix_web::error::ErrorBadRequest(format!("Invalid UTF-8 in field '{name}': {e}")))
+}
+
 #[utoipa::path(
     post,
     path = "/graph_query_upload/{graph_name}",
@@ -779,7 +805,8 @@ async fn graph_delete_row(data: serde_json::Value) -> Result<serde_json::Value, 
     request_body(content = String, description = "Multipart form data with 'file' and 'cypher' fields", content_type = "multipart/form-data"),
     responses(
         (status = 200, description = "Query executed successfully with uploaded CSV", body = String, content_type = "application/json"),
-        (status = 400, description = "Query execution failed or invalid form data", body = ErrorResponse)
+        (status = 400, description = "Query execution failed or invalid form data", body = ErrorResponse),
+        (status = 413, description = "The 'file' or 'cypher' field is larger than 100 MiB")
     )
 )]
 #[post("/graph_query_upload/{graph_name}")]
@@ -803,25 +830,21 @@ async fn graph_query_upload_endpoint(
             .content_disposition()
             .and_then(|cd| cd.get_name().map(ToString::to_string));
 
-        if let Some(field_name) = field_name {
-            // Read the field data into bytes
-            let mut bytes = actix_web::web::BytesMut::new();
-            while let Some(chunk) = futures_util::stream::StreamExt::next(&mut field).await {
-                let data =
-                    chunk.map_err(|e| actix_web::error::ErrorBadRequest(format!("Failed to read field chunk: {e}")))?;
-                bytes.extend_from_slice(&data);
+        match field_name.as_deref() {
+            Some(name @ ("file" | "cypher")) => {
+                let content = read_text_field(&mut field, name, MAX_UPLOAD_FIELD_BYTES).await?;
+                if name == "file" {
+                    csv_content = Some(content);
+                } else {
+                    cypher_query = Some(content);
+                }
             }
-
-            // Convert to string
-            let content = String::from_utf8(bytes.to_vec()).map_err(|e| {
-                actix_web::error::ErrorBadRequest(format!("Invalid UTF-8 in field '{field_name}': {e}"))
-            })?;
-
-            // Store the content based on field name
-            match field_name.as_str() {
-                "file" => csv_content = Some(content),
-                "cypher" => cypher_query = Some(content),
-                _ => tracing::warn!("Unexpected field in multipart data: {}", field_name),
+            other => {
+                // Fields this endpoint doesn't use are read and discarded without being buffered.
+                tracing::warn!("Ignoring unexpected field in multipart data: {:?}", other);
+                while let Some(chunk) = futures_util::stream::StreamExt::next(&mut field).await {
+                    chunk.map_err(|e| actix_web::error::ErrorBadRequest(format!("Failed to read field chunk: {e}")))?;
+                }
             }
         }
     }
@@ -833,7 +856,7 @@ async fn graph_query_upload_endpoint(
         cypher_query.ok_or_else(|| actix_web::error::ErrorBadRequest("Missing 'cypher' field in multipart data"))?;
 
     // Execute the query with uploaded CSV data
-    match graph_query_with_csv(&cypher_query, &graph_name, &csv_content).await {
+    match graph_query_with_csv(&cypher_query, &graph_name, csv_content).await {
         Ok(json_result) => Ok(HttpResponse::Ok().content_type("application/json").body(json_result)),
         Err(e) => Ok(HttpResponse::BadRequest().json(ErrorResponse { error: e.to_string() })),
     }
@@ -1497,7 +1520,7 @@ async fn graph_query(
 async fn graph_query_with_csv(
     query: &str,
     graph_name: &str,
-    csv_content: &str,
+    csv_content: String,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
         "graph_query_with_csv called with graph_name: {}, query: {}, csv_content length: {}",
@@ -1518,7 +1541,6 @@ async fn graph_query_with_csv(
 
     let graph_name = graph_name.to_string();
     let query = query.to_string();
-    let csv_content = csv_content.to_string();
 
     // replace filename in the query with a random uuid.
     let uuid = Uuid::new_v4().to_string();
@@ -2824,5 +2846,58 @@ mod tests {
         cache.invalidate_graph("g");
 
         assert!(cache.insert_if_current("falkor://a:6379", "other", generation, "o".to_string()));
+    }
+
+    // -- Upload fields are size-limited while they arrive (#22)
+
+    #[allow(clippy::future_not_send)]
+    async fn read_first_field_with_limit(
+        body: &'static str,
+        max_bytes: usize,
+    ) -> actix_web::http::StatusCode {
+        use actix_web::{App, HttpResponse, test, web};
+
+        #[allow(clippy::future_not_send)]
+        async fn handler(
+            mut payload: Multipart,
+            max_bytes: web::Data<usize>,
+        ) -> HttpResponse {
+            let mut field = futures_util::stream::StreamExt::next(&mut payload).await.unwrap().unwrap();
+            match read_text_field(&mut field, "file", **max_bytes).await {
+                Ok(text) => HttpResponse::Ok().body(text),
+                Err(error) => error.as_response_error().error_response(),
+            }
+        }
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(max_bytes))
+                .route("/", web::post().to(handler)),
+        )
+        .await;
+        let request = test::TestRequest::post()
+            .uri("/")
+            .insert_header(("content-type", "multipart/form-data; boundary=B"))
+            .set_payload(format!(
+                "--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{body}\r\n--B--\r\n"
+            ))
+            .to_request();
+        test::call_service(&app, request).await.status()
+    }
+
+    #[actix_web::test]
+    async fn upload_fields_within_the_limit_are_read() {
+        assert_eq!(
+            read_first_field_with_limit("0123456789", 10).await,
+            actix_web::http::StatusCode::OK
+        );
+    }
+
+    #[actix_web::test]
+    async fn upload_fields_over_the_limit_are_refused_with_413() {
+        assert_eq!(
+            read_first_field_with_limit("0123456789X", 10).await,
+            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 }
