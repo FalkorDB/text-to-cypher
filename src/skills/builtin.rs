@@ -85,19 +85,26 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
     let mut in_indented_block = false;
     for line in content.lines() {
         let trimmed = line.trim_start();
-        let fence_marker = ['`', '~'].into_iter().find_map(|c| {
+        // A fence is a run of 3+ ` or ~ indented by fewer than four columns (a tab advances to the
+        // next multiple of four); with four or more it is indented code. `blank_after` tells whether
+        // only spaces or tabs follow the run, which a closing fence requires.
+        let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t')).fold(0, |columns, c| {
+            if c == '\t' { columns / 4 * 4 + 4 } else { columns + 1 }
+        });
+        let fence_marker = ['`', '~'].into_iter().filter(|_| indent < 4).find_map(|c| {
             let run = trimmed.chars().take_while(|&x| x == c).count();
-            (run >= 3).then_some((c, run))
+            let blank_after = trimmed[run * c.len_utf8()..].trim_matches([' ', '\t']).is_empty();
+            (run >= 3).then_some((c, run, blank_after))
         });
 
         if let Some((open_char, open_len)) = fence {
-            if fence_marker.is_some_and(|(c, len)| c == open_char && len >= open_len) {
+            if fence_marker.is_some_and(|(c, len, blank_after)| c == open_char && len >= open_len && blank_after) {
                 fence = None;
             } else if has_write_clause(line) {
                 return true;
             }
-        } else if let Some(marker) = fence_marker {
-            fence = Some(marker);
+        } else if let Some((c, len, _)) = fence_marker {
+            fence = Some((c, len));
             in_indented_block = false;
         } else {
             let indented = line.starts_with("    ") || line.starts_with('\t');
@@ -231,5 +238,26 @@ mod tests {
         ));
         // A ``` line inside a ~~~ fence doesn't close it.
         assert!(teaches_write_cypher("~~~\n```\nCREATE (n)\n~~~\n"));
+    }
+
+    // -- Fences follow Markdown's rules for indentation and closing
+
+    #[test]
+    fn a_closing_fence_must_have_nothing_after_it() {
+        assert!(teaches_write_cypher("```\n```not-a-closer\nCREATE (n)\n```\n"));
+        assert!(teaches_write_cypher("~~~\n~~~ still code\nMATCH (n) DELETE n\n~~~\n"));
+        assert!(!teaches_write_cypher(
+            "~~~cypher\nMATCH (n) RETURN n\n~~~  \nNote: SET is not allowed.\n"
+        ));
+    }
+
+    #[test]
+    fn fences_indented_four_columns_are_code_not_fences() {
+        assert!(!teaches_write_cypher("    ~~~\n\nNote: CREATE is forbidden.\n"));
+        assert!(!teaches_write_cypher("\t```\n\nWrites such as DELETE are rejected.\n"));
+        assert!(
+            teaches_write_cypher("   ~~~\nCREATE (n)\n~~~\n"),
+            "three spaces still open a fence"
+        );
     }
 }
