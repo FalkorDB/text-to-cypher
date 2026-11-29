@@ -550,6 +550,53 @@ pub fn create_genai_client_with_endpoint(
     api_key: Option<&str>,
     llm_endpoint: Option<&str>,
 ) -> GenAiClient {
+    build_genai_client(api_key, llm_endpoint, None)
+}
+
+/// Creates a `GenAI` client whose API key is sent only to `key_provider`.
+///
+/// Requests to any other provider get no custom key, so `genai` falls back to that
+/// provider's own environment variable (for example `ANTHROPIC_API_KEY`). Use this
+/// whenever one client may talk to several providers, such as when listing models,
+/// so that a key issued by one provider is never sent to another.
+///
+/// # Panics
+///
+/// Panics if the HTTP client cannot be built, for example when the TLS backend fails to
+/// initialize, as `genai` itself did before 0.7.
+#[must_use]
+pub fn create_genai_client_for_provider(
+    api_key: Option<&str>,
+    llm_endpoint: Option<&str>,
+    key_provider: AdapterKind,
+) -> GenAiClient {
+    build_genai_client(api_key, llm_endpoint, Some(key_provider))
+}
+
+/// Whether an API key issued for `key_provider` may be sent to `adapter`.
+///
+/// Adapters that are different APIs of the same provider (`OpenAI` and its Responses API,
+/// `Gemini` and its Interactions API) share a key.
+#[must_use]
+pub fn api_key_applies_to(
+    key_provider: AdapterKind,
+    adapter: AdapterKind,
+) -> bool {
+    const fn provider_of(kind: AdapterKind) -> AdapterKind {
+        match kind {
+            AdapterKind::OpenAIResp => AdapterKind::OpenAI,
+            AdapterKind::GeminiIx => AdapterKind::Gemini,
+            other => other,
+        }
+    }
+    provider_of(key_provider) == provider_of(adapter)
+}
+
+fn build_genai_client(
+    api_key: Option<&str>,
+    llm_endpoint: Option<&str>,
+    key_provider: Option<AdapterKind>,
+) -> GenAiClient {
     let has_api_key = api_key.is_some();
     let has_endpoint = llm_endpoint.is_some_and(|endpoint| !endpoint.trim().is_empty());
 
@@ -567,6 +614,12 @@ pub fn create_genai_client_with_endpoint(
                     adapter_kind,
                     model_name,
                 } = model_iden;
+                if let Some(key_provider) = key_provider.filter(|&p| !api_key_applies_to(p, adapter_kind)) {
+                    tracing::info!(
+                        "Not sending the {key_provider} API key to {adapter_kind} (model: {model_name}); using its default auth"
+                    );
+                    return Ok(None);
+                }
                 tracing::info!("Using custom auth provider for {adapter_kind} (model: {model_name})");
                 Ok(Some(AuthData::from_single(key.clone())))
             },
@@ -880,6 +933,74 @@ pub async fn list_all_models_with_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key `client` would send for `model`, resolved without any network call.
+    async fn resolved_key(
+        client: &GenAiClient,
+        model: &str,
+    ) -> Option<String> {
+        match client.resolve_service_target(model).await.unwrap().auth {
+            AuthData::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_scoped_client_sends_the_key_only_to_its_own_provider() {
+        let client = create_genai_client_for_provider(Some("sk-openai"), None, AdapterKind::OpenAI);
+
+        assert_eq!(
+            resolved_key(&client, "openai::gpt-4o-mini").await.as_deref(),
+            Some("sk-openai")
+        );
+        for model in [
+            "anthropic::claude-3-5-haiku-latest",
+            "gemini::gemini-2.0-flash",
+            "groq::llama-3.1-8b-instant",
+            "cohere::command-r",
+            "deepseek::deepseek-chat",
+            "xai::grok-3",
+        ] {
+            assert_eq!(
+                resolved_key(&client, model).await,
+                None,
+                "the OpenAI key must not be sent for {model}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_scoped_client_keeps_the_key_for_the_same_providers_other_api() {
+        let client = create_genai_client_for_provider(Some("sk-openai"), None, AdapterKind::OpenAI);
+        assert_eq!(
+            resolved_key(&client, "openai_resp::gpt-5").await.as_deref(),
+            Some("sk-openai")
+        );
+
+        let client = create_genai_client_for_provider(Some("gemini-key"), None, AdapterKind::Gemini);
+        assert_eq!(
+            resolved_key(&client, "gemini::gemini-2.0-flash").await.as_deref(),
+            Some("gemini-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn unscoped_client_still_sends_the_key_for_its_request_model() {
+        let client = create_genai_client_with_endpoint(Some("sk-openai"), None);
+        assert_eq!(
+            resolved_key(&client, "openai::gpt-4o-mini").await.as_deref(),
+            Some("sk-openai")
+        );
+    }
+
+    #[test]
+    fn api_key_applies_to_matches_providers() {
+        assert!(api_key_applies_to(AdapterKind::OpenAI, AdapterKind::OpenAI));
+        assert!(api_key_applies_to(AdapterKind::OpenAI, AdapterKind::OpenAIResp));
+        assert!(api_key_applies_to(AdapterKind::GeminiIx, AdapterKind::Gemini));
+        assert!(!api_key_applies_to(AdapterKind::OpenAI, AdapterKind::Anthropic));
+        assert!(!api_key_applies_to(AdapterKind::Anthropic, AdapterKind::Gemini));
+    }
 
     #[test]
     fn parse_answer_confidence_extracts_and_strips_marker() {

@@ -584,7 +584,7 @@ impl TextToCypherClient {
         &self,
         adapter_kind: AdapterKind,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let client = core::create_genai_client_with_endpoint(Some(&self.api_key), self.llm_endpoint.as_deref());
+        let client = self.model_listing_client();
         core::list_adapter_models_with_endpoint(adapter_kind, &client, self.llm_endpoint.as_deref()).await
     }
 
@@ -604,6 +604,9 @@ impl TextToCypherClient {
     /// providers with a curated list still return models even when the configured API
     /// key does not match them. Providers without a curated list (e.g. Ollama) are only
     /// returned when reachable.
+    ///
+    /// The client's API key is sent only to the provider of the client's model; every other
+    /// provider is queried with its own default credentials (its environment variable).
     ///
     /// # Example
     ///
@@ -628,8 +631,23 @@ impl TextToCypherClient {
     pub async fn list_all_models(
         &self
     ) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
-        let client = core::create_genai_client_with_endpoint(Some(&self.api_key), self.llm_endpoint.as_deref());
+        let client = self.model_listing_client();
         core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await
+    }
+
+    /// The `GenAI` client used for model listing.
+    ///
+    /// Listing queries several providers with one client, so the client's API key is only
+    /// sent to the provider of the client's own model (`self.model`). Every other provider
+    /// uses its default auth (its own environment variable), so an `OpenAI` key never
+    /// reaches Anthropic, Google, Groq or any other provider.
+    fn model_listing_client(&self) -> genai::Client {
+        AdapterKind::from_model(&self.model).map_or_else(
+            |_| core::create_genai_client_with_endpoint(None, self.llm_endpoint.as_deref()),
+            |provider| {
+                core::create_genai_client_for_provider(Some(&self.api_key), self.llm_endpoint.as_deref(), provider)
+            },
+        )
     }
 }
 
