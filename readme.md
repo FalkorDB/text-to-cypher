@@ -134,6 +134,10 @@ cargo run --example list_client_models --no-default-features
 > with a curated list still return their well-known models even when no API key is
 > configured. The curated catalog is intentionally small and high-confidence — update it
 > when adding support for newer models.
+>
+> The client's API key is only sent to the provider of the client's model. Other
+> providers are queried with their own credentials (for example `ANTHROPIC_API_KEY`), so
+> an OpenAI key is never sent to Anthropic, Google or any other provider.
 
 There is also a lower-level [`list_models` example](examples/list_models.rs) that calls
 the `core::list_adapter_models` / `core::list_all_models` functions directly:
@@ -277,6 +281,8 @@ Values are returned as JSON:
 | value the client could not parse | `{"type": "unparseable", "error": "..."}` |
 
 The CSV load endpoints (`/load_csv`, `/graph_query_upload/{graph_name}`) keep returning only the rows, without column names.
+
+For `/load_csv`, `csv_file` must be a relative path inside FalkorDB's `IMPORT_FOLDER`, such as `data.csv` or `sub/data.csv`. Paths containing `..` and absolute paths are rejected.
 
 ## Configuration
 
