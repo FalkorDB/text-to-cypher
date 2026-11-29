@@ -282,11 +282,18 @@ impl UdfCatalog {
 /// (`a.b`) are called unquoted and stay as they are. Names that are empty or contain control
 /// characters (a newline, say) can't be shown on one prompt line and still match, so they are
 /// skipped rather than listed under a different name. So are names that start or end with a
-/// backtick, which would be quoted with three backticks in a row, like a Markdown fence.
+/// backtick or hold two in a row, which would be quoted with three or more backticks in a row,
+/// like a Markdown fence.
 fn callable_name(name: &str) -> Option<String> {
-    // A name starting or ending with a backtick would be written with three backticks in a row
-    // (```lib`), which reads as a Markdown code fence where the model's reply is parsed.
-    if name.is_empty() || name.chars().any(char::is_control) || name.starts_with('`') || name.ends_with('`') {
+    // A name starting or ending with a backtick, or holding two in a row, would be written with
+    // three or more backticks in a row (```lib`, `we````ird`), which reads as a Markdown code
+    // fence where the model's reply is parsed. A single backtick inside a name is fine.
+    if name.is_empty()
+        || name.chars().any(char::is_control)
+        || name.starts_with('`')
+        || name.ends_with('`')
+        || name.contains("``")
+    {
         return None;
     }
     let is_plain_identifier = |part: &str| {
@@ -706,6 +713,11 @@ mod tests {
         assert!(
             render_one("we`ird", "f").contains("\n- `we``ird`.f"),
             "a backtick inside a name is still quoted"
+        );
+        assert_eq!(
+            render_one("we``ird", "f"),
+            "",
+            "two backticks in a row would be quoted as four"
         );
     }
 }
