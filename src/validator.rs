@@ -71,8 +71,12 @@ impl CypherValidator {
             errors.push("Query does not contain valid Cypher keywords".to_string());
         }
 
+        // Keyword and bracket checks only look at executable Cypher: string literals,
+        // backtick-quoted names and comments may contain anything.
+        let masked = Self::mask_literals_and_comments(query);
+
         // Check for dangerous operations
-        if Self::contains_dangerous_clause(&patterns.dangerous_ops, &Self::mask_literals_and_comments(query)) {
+        if Self::contains_dangerous_clause(&patterns.dangerous_ops, &masked) {
             errors.push("Query contains potentially dangerous operations (DROP, DELETE ALL)".to_string());
         }
 
@@ -94,12 +98,12 @@ impl CypherValidator {
         }
 
         // Check for balanced parentheses
-        if !Self::check_balanced_parentheses(query) {
+        if !Self::check_balanced_parentheses(&masked) {
             errors.push("Unbalanced parentheses in query".to_string());
         }
 
         // Check for balanced brackets
-        if !Self::check_balanced_brackets(query) {
+        if !Self::check_balanced_brackets(&masked) {
             errors.push("Unbalanced brackets in query".to_string());
         }
 
@@ -421,5 +425,38 @@ mod tests {
         assert!(CypherValidator::check_balanced_parentheses("(()())"));
         assert!(!CypherValidator::check_balanced_parentheses("(()"));
         assert!(!CypherValidator::check_balanced_parentheses("())"));
+    }
+
+    // -- Brackets inside strings, names and comments don't count (#8)
+
+    #[test]
+    fn brackets_inside_string_literals_are_ignored() {
+        for query in [
+            "MATCH (n:Post) WHERE n.text CONTAINS ':)' RETURN n",
+            "MATCH (n:Post) WHERE n.name = '[draft' RETURN n",
+            "MATCH (n:Post) WHERE n.name = \"(a\" RETURN n",
+            "MATCH (n) RETURN n.x AS `a(` ",
+            "MATCH (n) // see (note\nRETURN n",
+            "MATCH (n) /* [ */ RETURN n",
+        ] {
+            let result = CypherValidator::validate(query);
+            assert!(result.is_valid, "{query}: {:?}", result.errors);
+        }
+    }
+
+    #[test]
+    fn real_unbalanced_brackets_are_still_rejected() {
+        let result = CypherValidator::validate("MATCH (n WHERE n.text = ')' RETURN n");
+        assert!(
+            result.errors.iter().any(|e| e.contains("parentheses")),
+            "{:?}",
+            result.errors
+        );
+        let result = CypherValidator::validate("MATCH (n) RETURN [1, 2");
+        assert!(
+            result.errors.iter().any(|e| e.contains("brackets")),
+            "{:?}",
+            result.errors
+        );
     }
 }
