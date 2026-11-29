@@ -255,6 +255,8 @@ pub fn clean_generated_cypher_response(response: &str) -> String {
 
     query = strip_known_prefixes(query);
     query = strip_surrounding_quotes(query);
+    // Before the header check, so `/* note */ x=1 MATCH ...` still gets its `CYPHER` prefix.
+    query = skip_leading_comments(query);
 
     let normalized = normalize_parameter_header(query);
     let mut query = normalized.as_ref();
@@ -1343,6 +1345,20 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("Here's what I'd run:\n// RETURN is only a note\nMATCH (n) RETURN n"),
             "MATCH (n) RETURN n"
+        );
+    }
+
+    // -- Parameter headers after a leading comment
+
+    #[test]
+    fn clean_generated_cypher_response_normalizes_param_headers_after_leading_comments() {
+        assert_eq!(
+            clean_generated_cypher_response("/* scan */ x=1 MATCH (n {v: $x}) RETURN n"),
+            "CYPHER x=1 MATCH (n {v: $x}) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("// params\nCYPHER x=1 MATCH (n {v: $x}) RETURN n"),
+            "CYPHER x=1 MATCH (n {v: $x}) RETURN n"
         );
     }
 }
