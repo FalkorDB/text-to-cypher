@@ -81,40 +81,51 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
 
     // The open fence's character and length; a fence closes on the same character, at least as long.
     let mut fence: Option<(char, usize)> = None;
-    let mut previous_blank = true;
-    let mut in_indented_block = false;
+    // Whether the previous line left a paragraph open. Indented code can't interrupt a paragraph
+    // (an indented line there is a continuation of the text), but it may follow a blank line or
+    // a heading.
+    let mut paragraph_open = false;
     for line in content.lines() {
         let trimmed = line.trim_start();
-        // A fence is a run of 3+ ` or ~ indented by fewer than four columns (a tab advances to the
-        // next multiple of four); with four or more it is indented code. `blank_after` tells whether
-        // only spaces or tabs follow the run, which a closing fence requires.
+        // Indentation in columns; a tab advances to the next multiple of four.
         let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t')).fold(0, |columns, c| {
             if c == '\t' { columns / 4 * 4 + 4 } else { columns + 1 }
         });
-        let fence_marker = ['`', '~'].into_iter().filter(|_| indent < 4).find_map(|c| {
+        // A run of 3+ ` or ~; `blank_after` tells whether only spaces or tabs follow it, which a
+        // closing fence requires.
+        let fence_marker = ['`', '~'].into_iter().find_map(|c| {
             let run = trimmed.chars().take_while(|&x| x == c).count();
             let blank_after = trimmed[run * c.len_utf8()..].trim_matches([' ', '\t']).is_empty();
             (run >= 3).then_some((c, run, blank_after))
         });
 
         if let Some((open_char, open_len)) = fence {
+            // A closing fence may be indented, as fences inside list items are.
             if fence_marker.is_some_and(|(c, len, blank_after)| c == open_char && len >= open_len && blank_after) {
                 fence = None;
             } else if has_write_clause(line) {
                 return true;
             }
-        } else if let Some((c, len, _)) = fence_marker {
+            paragraph_open = false;
+            continue;
+        }
+
+        // A fence opens when indented fewer than four columns, or deeper right after a line of text
+        // such as a list item (`1. Example:`), where the indentation belongs to the item. Alone,
+        // four columns make it indented code.
+        if let Some((c, len, _)) = fence_marker.filter(|_| indent < 4 || paragraph_open) {
             fence = Some((c, len));
-            in_indented_block = false;
-        } else {
-            let indented = line.starts_with("    ") || line.starts_with('\t');
-            // An indented code block starts after a blank line (it can't interrupt a paragraph).
-            in_indented_block = indented && !trimmed.is_empty() && (previous_blank || in_indented_block);
-            if in_indented_block && has_write_clause(line) {
+            paragraph_open = false;
+        } else if trimmed.is_empty() {
+            paragraph_open = false;
+        } else if indent >= 4 && !paragraph_open {
+            if has_write_clause(line) {
                 return true;
             }
+        } else {
+            // Text: a heading doesn't leave a paragraph open, anything else does.
+            paragraph_open = !trimmed.starts_with('#');
         }
-        previous_blank = trimmed.is_empty();
     }
     false
 }
@@ -259,5 +270,31 @@ mod tests {
             teaches_write_cypher("   ~~~\nCREATE (n)\n~~~\n"),
             "three spaces still open a fence"
         );
+    }
+
+    // -- List items, tab stops and headings
+
+    #[test]
+    fn teaches_write_cypher_scans_fences_inside_list_items() {
+        assert!(teaches_write_cypher(
+            "1. Example:\n    ```cypher\n    CREATE (n:X)\n    ```\n"
+        ));
+        assert!(teaches_write_cypher(
+            "- Example:\n    ~~~\n    MATCH (n) DELETE n\n    ~~~\n"
+        ));
+    }
+
+    #[test]
+    fn teaches_write_cypher_counts_indentation_in_columns() {
+        assert!(teaches_write_cypher("Example:\n\n \tCREATE (n:X)\n"));
+        assert!(teaches_write_cypher("Example:\n\n  \tMERGE (n:X)\n"));
+    }
+
+    #[test]
+    fn teaches_write_cypher_scans_indented_code_after_a_heading() {
+        assert!(teaches_write_cypher("# Example\n    CREATE (n:X)\n"));
+        assert!(!teaches_write_cypher(
+            "Some prose about CREATE\n    continued here, not code.\n"
+        ));
     }
 }
