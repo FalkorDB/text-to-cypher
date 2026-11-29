@@ -554,8 +554,12 @@ fn strip_explanation_suffix(query: &str) -> &str {
         .iter()
         .flat_map(|marker| lower.match_indices(marker).map(|(index, _)| index))
         .filter(|&index| {
+            // An explanation reads "Note: text"; with no space after the colon the same word is a
+            // label predicate (`WHERE note:Person`), which is part of the query.
+            let after_colon = lower[index..].find(':').map_or(index, |colon| index + colon + 1);
             index > 0
                 && matches!(query.as_bytes()[index - 1], b' ' | b'\n' | b'\t' | b'\r')
+                && query.as_bytes().get(after_colon).is_none_or(u8::is_ascii_whitespace)
                 && regions[index] == Region::Code
                 && depth_before[index] <= 0
         })
@@ -1290,5 +1294,17 @@ mod tests {
             clean_generated_cypher_response("Load CSVs using the query below:\nMATCH (n) RETURN n"),
             "MATCH (n) RETURN n"
         );
+    }
+
+    // -- Label predicates are not explanation markers
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_note_label_predicates() {
+        for query in [
+            "MATCH (note) WHERE\tnote:Person RETURN note",
+            "MATCH (note) WHERE note:Person RETURN note",
+        ] {
+            assert_eq!(clean_generated_cypher_response(query), query.replace('\t', " "));
+        }
     }
 }
