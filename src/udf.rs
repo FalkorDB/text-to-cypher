@@ -110,10 +110,13 @@ impl UdfCatalog {
         &self.libraries
     }
 
-    /// Whether the catalog exposes no callable functions.
+    /// Whether the catalog exposes no callable functions: none whose library and function names
+    /// can both be written in a query (see [`Self::render`]).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.libraries.iter().all(|lib| lib.functions.is_empty())
+        !self.libraries.iter().any(|lib| {
+            callable_name(&lib.name).is_some() && lib.functions.iter().any(|f| callable_name(&f.name).is_some())
+        })
     }
 
     /// Parse the reply of `GRAPH.UDF LIST` into a catalog.
@@ -671,5 +674,24 @@ mod tests {
     fn render_is_empty_when_no_function_can_be_listed() {
         assert_eq!(render_one("lib", "bad\nname"), "");
         assert_eq!(render_one("bad\nlib", "f"), "");
+    }
+
+    // -- is_empty matches what render can list
+
+    #[test]
+    fn is_empty_matches_what_render_can_list() {
+        let catalog = |library: &str, function: &str| {
+            UdfCatalog::from_libraries(vec![UdfLibrary {
+                name: library.to_string(),
+                functions: vec![UdfFunction {
+                    name: function.to_string(),
+                    signature_hint: None,
+                    description: None,
+                }],
+            }])
+        };
+        assert!(catalog("lib", "bad\nname").is_empty());
+        assert!(catalog("bad\nlib", "f").is_empty());
+        assert!(!catalog("lib", "f").is_empty());
     }
 }
