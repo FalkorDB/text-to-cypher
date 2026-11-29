@@ -111,11 +111,17 @@ fn format_map_key(key: &str) -> String {
 
 /// Double-quotes a string value for the text format, escaping it with JSON rules.
 ///
-/// Quotes, backslashes, line breaks and other control characters are escaped, so a value
+/// Quotes, backslashes, line breaks, other control characters and the Unicode line and
+/// paragraph separators are escaped, so a value
 /// can't end its record line early, fake extra numbered rows, or leave quotes unbalanced.
 /// Non-ASCII text is kept as is.
 fn quote_string(value: &str) -> String {
-    serde_json::Value::from(value).to_string()
+    // JSON leaves U+2028 and U+2029 (line and paragraph separators) as they are, but readers that
+    // honour Unicode line breaks would still start a new line there.
+    serde_json::Value::from(value)
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 /// Converts days since 1970-01-01 to a (year, month, day) civil date.
@@ -767,5 +773,12 @@ mod tests {
             r#""C:\\dir""#
         );
         assert_eq!(format_falkor_value(&FalkorValue::String("Ünï ✓".into())), "\"Ünï ✓\"");
+    }
+
+    #[test]
+    fn string_values_escape_unicode_line_separators() {
+        let out = format_falkor_value(&FalkorValue::String("a\u{2028}2. forged\u{2029}b".into()));
+        assert_eq!(out, r#""a\u20282. forged\u2029b""#);
+        assert!(!out.contains(['\u{2028}', '\u{2029}']));
     }
 }
