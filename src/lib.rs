@@ -605,6 +605,10 @@ impl TextToCypherClient {
     /// key does not match them. Providers without a curated list (e.g. Ollama) are only
     /// returned when reachable.
     ///
+    /// With a custom endpoint ([`Self::with_llm_endpoint`]) only the provider of the client's
+    /// model is listed, with exactly the models that endpoint serves, and an error is returned
+    /// if the endpoint can't be listed.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -628,6 +632,14 @@ impl TextToCypherClient {
     pub async fn list_all_models(
         &self
     ) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        if self.llm_endpoint.as_deref().is_some_and(|endpoint| !endpoint.trim().is_empty()) {
+            // A custom endpoint is one server implementing the provider of this client's model;
+            // asking it once per provider would list its models under every provider.
+            let provider = AdapterKind::from_model(&self.model)
+                .map_err(|e| format!("Cannot tell which provider '{}' belongs to: {e}", self.model))?;
+            let models = self.list_models(provider).await?;
+            return Ok(std::collections::HashMap::from([(provider, models)]));
+        }
         let client = core::create_genai_client_with_endpoint(Some(&self.api_key), self.llm_endpoint.as_deref());
         core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await
     }
