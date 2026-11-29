@@ -585,7 +585,10 @@ impl TextToCypherClient {
         adapter_kind: AdapterKind,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         let client = self.model_listing_client();
-        core::list_adapter_models_with_endpoint(adapter_kind, &client, self.llm_endpoint.as_deref()).await
+        let endpoint = core::model_provider(&self.model).map_or(self.llm_endpoint.as_deref(), |provider| {
+            core::listing_endpoint_for(adapter_kind, self.llm_endpoint.as_deref(), provider)
+        });
+        core::list_adapter_models_with_endpoint(adapter_kind, &client, endpoint).await
     }
 
     /// Lists all available models across all supported AI providers
@@ -632,7 +635,12 @@ impl TextToCypherClient {
         &self
     ) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
         let client = self.model_listing_client();
-        core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await
+        match core::model_provider(&self.model) {
+            Some(provider) => {
+                core::list_all_models_with_provider_endpoint(&client, self.llm_endpoint.as_deref(), provider).await
+            }
+            None => core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await,
+        }
     }
 
     /// The `GenAI` client used for model listing.

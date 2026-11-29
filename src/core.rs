@@ -594,6 +594,17 @@ pub fn model_provider(model: &str) -> Option<AdapterKind> {
     AdapterKind::from_model(model).ok()
 }
 
+/// The endpoint override to use when listing `adapter`'s models: the custom endpoint only for
+/// the provider it belongs to; every other provider is listed at its own endpoint.
+#[must_use]
+pub fn listing_endpoint_for(
+    adapter: AdapterKind,
+    llm_endpoint: Option<&str>,
+    endpoint_provider: AdapterKind,
+) -> Option<&str> {
+    llm_endpoint.filter(|_| api_key_applies_to(endpoint_provider, adapter))
+}
+
 /// Whether an API key issued for `key_provider` may be sent to `adapter`.
 ///
 /// Adapters that are different APIs of the same provider (`OpenAI` and its Responses API,
@@ -651,7 +662,11 @@ fn build_genai_client(
     if let Some(endpoint) = llm_endpoint.and_then(normalize_llm_endpoint) {
         let service_target_resolver = ServiceTargetResolver::from_resolver_fn(
             move |mut service_target: genai::ServiceTarget| -> Result<genai::ServiceTarget, genai::resolver::Error> {
-                service_target.endpoint = Endpoint::from_owned(endpoint.clone());
+                // A custom endpoint belongs to the key's provider. Other providers keep their own
+                // endpoint, so the credentials they fall back to never reach the custom server.
+                if key_provider.is_none_or(|p| api_key_applies_to(p, service_target.model.adapter_kind)) {
+                    service_target.endpoint = Endpoint::from_owned(endpoint.clone());
+                }
                 Ok(service_target)
             },
         );
@@ -914,12 +929,43 @@ pub async fn list_all_models(
 
 /// Lists all available models across all supported AI providers with an optional endpoint override.
 ///
+/// The override is used for every provider. To list a custom endpoint that belongs to one
+/// provider, use [`list_all_models_with_provider_endpoint`]; with a client from
+/// [`create_genai_client`] and a key, note that the key is sent to every provider, so prefer a
+/// client from [`create_genai_client_for_provider`].
+///
 /// # Errors
 ///
 /// This function returns `Ok` with partial results even when individual adapters fail.
 pub async fn list_all_models_with_endpoint(
     client: &GenAiClient,
     llm_endpoint: Option<&str>,
+) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn Error + Send + Sync>> {
+    list_all_models_using(client, |_| llm_endpoint).await
+}
+
+/// Lists all available models, using `llm_endpoint` only for `endpoint_provider`.
+///
+/// Every other provider is listed at its own endpoint, so the credentials it falls back to
+/// (its environment variable) never reach the custom endpoint.
+///
+/// # Errors
+///
+/// This function returns `Ok` with partial results even when individual adapters fail.
+pub async fn list_all_models_with_provider_endpoint(
+    client: &GenAiClient,
+    llm_endpoint: Option<&str>,
+    endpoint_provider: AdapterKind,
+) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn Error + Send + Sync>> {
+    list_all_models_using(client, |adapter| {
+        listing_endpoint_for(adapter, llm_endpoint, endpoint_provider)
+    })
+    .await
+}
+
+async fn list_all_models_using<'a>(
+    client: &GenAiClient,
+    endpoint_for: impl Fn(AdapterKind) -> Option<&'a str>,
 ) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn Error + Send + Sync>> {
     use std::collections::HashMap;
 
@@ -937,7 +983,7 @@ pub async fn list_all_models_with_endpoint(
     let mut results = HashMap::new();
 
     for &adapter in ADAPTERS {
-        match list_adapter_models_with_endpoint(adapter, client, llm_endpoint).await {
+        match list_adapter_models_with_endpoint(adapter, client, endpoint_for(adapter)).await {
             Ok(models) => {
                 results.insert(adapter, models);
             }
@@ -1193,6 +1239,41 @@ mod tests {
             model_provider("mistral:7b"),
             Some(AdapterKind::Ollama),
             "an Ollama tag, not the Mistral cloud"
+        );
+    }
+
+    #[test]
+    fn listing_endpoint_applies_only_to_its_provider() {
+        let endpoint = Some("http://127.0.0.1:9/v1/");
+        assert_eq!(
+            listing_endpoint_for(AdapterKind::OpenAI, endpoint, AdapterKind::OpenAI),
+            endpoint
+        );
+        assert_eq!(
+            listing_endpoint_for(AdapterKind::Anthropic, endpoint, AdapterKind::OpenAI),
+            None
+        );
+        assert_eq!(
+            listing_endpoint_for(AdapterKind::Gemini, endpoint, AdapterKind::OpenAI),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_scoped_client_sends_only_its_provider_to_the_custom_endpoint() {
+        let client =
+            create_genai_client_for_provider(Some("sk-openai"), Some("http://127.0.0.1:9/v1/"), AdapterKind::OpenAI);
+        let base_url = |target: genai::ServiceTarget| target.endpoint.base_url().to_string();
+
+        let openai = client.resolve_service_target("openai::gpt-4o-mini").await.unwrap();
+        assert_eq!(base_url(openai), "http://127.0.0.1:9/v1/");
+        let anthropic = client
+            .resolve_service_target("anthropic::claude-3-5-haiku-latest")
+            .await
+            .unwrap();
+        assert!(
+            !base_url(anthropic).contains("127.0.0.1"),
+            "Anthropic must keep its own endpoint"
         );
     }
 }
