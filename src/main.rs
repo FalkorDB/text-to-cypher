@@ -933,12 +933,19 @@ async fn log_import_folder_files() {
 /// Checks that a `/load_csv` file name stays inside `FalkorDB`'s `IMPORT_FOLDER`.
 ///
 /// Only a relative path made of plain names is accepted (`data.csv`, `sub/data.csv`).
-/// `..`, absolute paths and drive prefixes are rejected before the server touches the
-/// filesystem, so the endpoint can't be used to probe which files exist elsewhere.
+/// `..`, absolute paths, backslashes and drive prefixes (`C:`) are rejected, on every platform,
+/// before the server touches the filesystem, so the endpoint can't be used to probe which
+/// files exist elsewhere.
 fn validate_csv_file_name(csv_file: &str) -> Result<(), String> {
     use std::path::{Component, Path};
 
+    // Backslashes and drive letters are rejected on every platform: on Unix they are ordinary
+    // characters, but they mean "another directory" or "another drive" to anyone reading the
+    // name, and a Windows host would honour them.
+    let has_windows_path_syntax = csv_file.contains('\\')
+        || (csv_file.as_bytes().get(1) == Some(&b':') && csv_file.as_bytes()[0].is_ascii_alphabetic());
     let is_plain_relative_path = !csv_file.contains('\0')
+        && !has_windows_path_syntax
         && Path::new(csv_file)
             .components()
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
@@ -2868,6 +2875,10 @@ mod tests {
             "/etc/passwd",
             "/root/.bashrc",
             "data.csv\0",
+            "C:\\outside.csv",
+            "c:outside.csv",
+            "\\\\server\\share\\outside.csv",
+            "sub\\..\\..\\outside.csv",
         ] {
             assert!(validate_csv_file_name(name).is_err(), "{name:?} should be rejected");
         }
