@@ -49,7 +49,7 @@ on:
 ### 2. Binary Download Strategy
 The Dockerfile downloads pre-built binaries from the GitHub release:
 ```dockerfile
-ARG VERSION=v0.1.0-alpha.1
+ARG VERSION=latest   # or a release tag such as v0.3.1
 wget -O /tmp/text-to-cypher.tar.gz \
   "https://github.com/FalkorDB/text-to-cypher/releases/download/${VERSION}/text-to-cypher-linux-${RUST_ARCH}.tar.gz"
 ```
