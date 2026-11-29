@@ -281,9 +281,12 @@ impl UdfCatalog {
 /// `lib-x.f()`, which parses as `lib - x.f()`. Dotted names made of plain identifiers
 /// (`a.b`) are called unquoted and stay as they are. Names that are empty or contain control
 /// characters (a newline, say) can't be shown on one prompt line and still match, so they are
-/// skipped rather than listed under a different name.
+/// skipped rather than listed under a different name. So are names that start or end with a
+/// backtick, which would be quoted with three backticks in a row, like a Markdown fence.
 fn callable_name(name: &str) -> Option<String> {
-    if name.is_empty() || name.chars().any(char::is_control) {
+    // A name starting or ending with a backtick would be written with three backticks in a row
+    // (```lib`), which reads as a Markdown code fence where the model's reply is parsed.
+    if name.is_empty() || name.chars().any(char::is_control) || name.starts_with('`') || name.ends_with('`') {
         return None;
     }
     let is_plain_identifier = |part: &str| {
@@ -693,5 +696,16 @@ mod tests {
         assert!(catalog("lib", "bad\nname").is_empty());
         assert!(catalog("bad\nlib", "f").is_empty());
         assert!(!catalog("lib", "f").is_empty());
+    }
+    // -- Names that would read as a code fence
+
+    #[test]
+    fn names_that_would_read_as_a_code_fence_are_left_out() {
+        assert_eq!(render_one("`lib", "f"), "");
+        assert_eq!(render_one("lib", "f`"), "");
+        assert!(
+            render_one("we`ird", "f").contains("\n- `we``ird`.f"),
+            "a backtick inside a name is still quoted"
+        );
     }
 }
