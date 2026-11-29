@@ -951,7 +951,10 @@ pub async fn list_all_models_with_endpoint(
 /// Lists all available models, using `llm_endpoint` only for `endpoint_provider`.
 ///
 /// Every other provider is listed at its own endpoint, so the credentials it falls back to
-/// (its environment variable) never reach the custom endpoint.
+/// (its environment variable) never reach the custom endpoint. This holds only when `client`
+/// is scoped the same way: build it with [`create_genai_client_for_provider`] for
+/// `endpoint_provider`. A client from [`create_genai_client_with_endpoint`] with an endpoint
+/// still resolves that endpoint for every provider.
 ///
 /// # Errors
 ///
