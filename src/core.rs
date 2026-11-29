@@ -497,11 +497,15 @@ fn starts_with_cypher_keyword(query: &str) -> bool {
     })
 }
 
-/// Whether `lower` (lower-cased) starts with `load csv`.
+/// Whether `lower` (lower-cased) starts with the clause `load csv` (not `load csvs`).
 fn is_load_csv(lower: &str) -> bool {
-    lower
-        .strip_prefix("load")
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with("csv"))
+    lower.strip_prefix("load").is_some_and(|rest| {
+        rest.starts_with(char::is_whitespace)
+            && rest
+                .trim_start()
+                .strip_prefix("csv")
+                .is_some_and(|after| is_word_boundary(after, 0))
+    })
 }
 
 /// Byte offsets of every whole-word occurrence of `needle` in `haystack`.
@@ -1272,6 +1276,19 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("/* scan */ match (n) RETURN n"),
             "match (n) RETURN n"
+        );
+    }
+
+    // -- LOAD CSV needs a word boundary
+
+    #[test]
+    fn load_csv_needs_a_word_boundary_after_csv() {
+        assert!(is_load_csv("load csv from 'x' as r return r"));
+        assert!(!is_load_csv("load csvs using the query below"));
+        assert!(!is_load_csv("load csvfile from 'x'"));
+        assert_eq!(
+            clean_generated_cypher_response("Load CSVs using the query below:\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
         );
     }
 }
