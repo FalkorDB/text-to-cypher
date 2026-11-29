@@ -1007,20 +1007,34 @@ mod tests {
     #[ignore = "Requires a running FalkorDB"]
     async fn path_results_are_formatted_instead_of_unparseable() {
         let connection = std::env::var("FALKORDB_TEST_URL").unwrap_or_else(|_| "falkor://127.0.0.1:6379".to_string());
-        let graph = "t2c_path_results_test";
+        // A graph name of its own, so running the test never touches an existing graph.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let graph = format!("t2c_path_results_test_{}_{nanos}", std::process::id());
         execute_cypher_query(
-            "MATCH (n) DETACH DELETE n WITH count(*) AS _ CREATE (:Emp {n: 'boss'})-[:MANAGES]->(:Emp {n: 'dev'})",
-            graph,
+            "CREATE (:Emp {n: 'boss'})-[:MANAGES]->(:Emp {n: 'dev'})",
+            &graph,
             &connection,
             false,
         )
         .await
         .expect("seed the test graph");
 
-        let result = execute_cypher_query("MATCH p = (:Emp)-[:MANAGES]->(:Emp) RETURN p", graph, &connection, true)
-            .await
-            .expect("path query");
+        let result = execute_cypher_query(
+            "MATCH p = (:Emp)-[:MANAGES]->(:Emp) RETURN p",
+            &graph,
+            &connection,
+            true,
+        )
+        .await;
 
+        let info: FalkorConnectionInfo = connection.as_str().try_into().expect("connection info");
+        let client = build_falkordb_async_client(info).await.expect("client");
+        client.select_graph(&graph).delete().await.expect("delete the test graph");
+
+        let result = result.expect("path query");
         assert!(!result.contains("unparseable"), "{result}");
         assert_eq!(result, r#"(:Emp {n: "boss"})-[:MANAGES]-(:Emp {n: "dev"})"#);
     }
