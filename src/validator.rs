@@ -75,6 +75,12 @@ impl CypherValidator {
         // backtick-quoted names and comments may contain anything.
         let masked = Self::mask_literals_and_comments(query);
 
+        // Masking an unclosed string or comment would hide everything after it, including
+        // unbalanced brackets, so an unclosed one is an error in itself.
+        if let Some(what) = Self::unterminated_literal_or_comment(query) {
+            errors.push(format!("Unterminated {what} in query"));
+        }
+
         // Check for dangerous operations
         if Self::contains_dangerous_clause(&patterns.dangerous_ops, &masked) {
             errors.push("Query contains potentially dangerous operations (DROP, DELETE ALL)".to_string());
@@ -227,6 +233,58 @@ impl CypherValidator {
             }
         }
         out
+    }
+
+    /// Returns what is left open at the end of `query` (a string literal, a backtick-quoted
+    /// name or a block comment), scanning with the same rules as `mask_literals_and_comments`.
+    fn unterminated_literal_or_comment(query: &str) -> Option<&'static str> {
+        let mut chars = query.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' | '"' | '`' => {
+                    let mut closed = false;
+                    while let Some(inner) = chars.next() {
+                        if inner == '\\' && c != '`' {
+                            chars.next();
+                        } else if inner == c {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return Some(if c == '`' {
+                            "backtick-quoted name"
+                        } else {
+                            "string literal"
+                        });
+                    }
+                }
+                '/' if chars.peek() == Some(&'/') => {
+                    for inner in chars.by_ref() {
+                        if inner == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    let mut prev = ' ';
+                    let mut closed = false;
+                    for inner in chars.by_ref() {
+                        if prev == '*' && inner == '/' {
+                            closed = true;
+                            break;
+                        }
+                        prev = inner;
+                    }
+                    if !closed {
+                        return Some("block comment");
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Checks if parentheses are balanced in the query
@@ -458,5 +516,36 @@ mod tests {
             "{:?}",
             result.errors
         );
+    }
+
+    // -- Unclosed strings and comments are errors, not hidden text
+
+    #[test]
+    fn unterminated_literals_and_comments_are_errors() {
+        for (query, what) in [
+            ("MATCH (n WHERE n.x = 'abc RETURN n", "string literal"),
+            ("MATCH (n) WHERE n.x = \"abc RETURN n", "string literal"),
+            ("MATCH (n) RETURN n.x AS `abc", "backtick-quoted name"),
+            ("MATCH (n) /* note RETURN n", "block comment"),
+        ] {
+            let result = CypherValidator::validate(query);
+            assert!(!result.is_valid, "{query}");
+            assert!(
+                result.errors.iter().any(|e| e == &format!("Unterminated {what} in query")),
+                "{query}: {:?}",
+                result.errors
+            );
+        }
+    }
+
+    #[test]
+    fn closed_literals_with_escapes_are_not_unterminated() {
+        for query in [
+            r"MATCH (n) WHERE n.x = 'it\'s' RETURN n",
+            "MATCH (n) WHERE n.x = \"a \\\" b\" RETURN n",
+            "MATCH (n) // trailing comment",
+        ] {
+            assert_eq!(CypherValidator::unterminated_literal_or_comment(query), None, "{query}");
+        }
     }
 }
