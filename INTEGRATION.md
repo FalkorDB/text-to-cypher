@@ -123,7 +123,7 @@ jobs:
 If you want to build from source in your Dockerfile:
 
 ```dockerfile
-FROM rust:1.85-alpine AS builder
+FROM rust:1.95-alpine AS builder
 
 # Install build dependencies
 RUN apk add --no-cache musl-dev git
