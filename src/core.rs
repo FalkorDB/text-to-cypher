@@ -342,7 +342,7 @@ fn param_header_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)^\s*(?:cypher\s+)?((?:[a-z_][a-z0-9_]*\s*=\s*(?:'[^']*'|"[^"]*"|\[[^\]]*\]|\{[^}]*\}|\([^)]*\)|[^\s,]+)\s*,?\s*)+)(match|optional|call|return|with|unwind|create|merge)\b"#,
+            r#"(?is)^\s*(?:cypher\s+)?((?:[a-z_][a-z0-9_]*\s*=\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\[[^\]]*\]|\{[^}]*\}|\([^)]*\)|[^\s,]+)\s*,?\s*)+)(match|optional|call|return|with|unwind|create|merge)\b"#,
         )
         .expect("valid param header regex")
     })
@@ -365,10 +365,14 @@ fn normalize_parameter_header(query: &str) -> Cow<'_, str> {
 /// collapsing runs of whitespace outside quotes.
 fn strip_top_level_commas(pairs: &str) -> String {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut depth = 0_i32;
     let mut out = String::with_capacity(pairs.len());
     for mut c in pairs.chars() {
         match quote {
+            // Inside a quoted value a backslash escapes the next character (`'it\'s'`).
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
             Some(q) if c == q => quote = None,
             Some(_) => {}
             None => match c {
@@ -1359,6 +1363,20 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("// params\nCYPHER x=1 MATCH (n {v: $x}) RETURN n"),
             "CYPHER x=1 MATCH (n {v: $x}) RETURN n"
+        );
+    }
+
+    // -- Escaped quotes in parameter header values
+
+    #[test]
+    fn param_header_values_keep_escaped_quotes_and_spacing() {
+        assert_eq!(
+            clean_generated_cypher_response(r"names=['a\'  b', 'c'] MATCH (n) WHERE n.name IN $names RETURN n"),
+            r"CYPHER names=['a\'  b', 'c'] MATCH (n) WHERE n.name IN $names RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response(r"/* p */ s='x\'y,  z', n=1 MATCH (m {v: $s}) RETURN m"),
+            r"CYPHER s='x\'y,  z' n=1 MATCH (m {v: $s}) RETURN m"
         );
     }
 }
