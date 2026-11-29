@@ -1164,4 +1164,27 @@ mod tests {
             std::collections::HashMap::from([(AdapterKind::OpenAI, vec!["m".to_string()])])
         );
     }
+
+    // -- A custom endpoint behind an unqualified model name is still listed
+
+    #[tokio::test]
+    async fn client_lists_a_custom_endpoint_for_an_unqualified_model_name() {
+        // An OpenAI-compatible server (vLLM, say) with a model name genai doesn't recognise.
+        let endpoint = serve_model_list(&["Qwen/Qwen2.5-7B-Instruct"]).await;
+        let client = crate::TextToCypherClient::new("Qwen/Qwen2.5-7B-Instruct", "k", "falkor://127.0.0.1:6379")
+            .with_llm_endpoint(endpoint);
+        let all = client.list_all_models().await.unwrap();
+        assert_eq!(
+            all,
+            std::collections::HashMap::from([(AdapterKind::OpenAI, vec!["Qwen/Qwen2.5-7B-Instruct".to_string()])])
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_ollama_models_are_listed_with_the_ollama_protocol_only() {
+        let client = crate::TextToCypherClient::new("ollama::llama3", "k", "falkor://127.0.0.1:6379")
+            .with_llm_endpoint("http://127.0.0.1:1/");
+        let error = client.list_all_models().await.expect_err("nothing listens on port 1");
+        assert!(error.to_string().contains("Ollama"), "{error}");
+    }
 }

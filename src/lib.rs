@@ -223,6 +223,16 @@ pub struct TextToCypherClient {
 }
 
 impl TextToCypherClient {
+    /// Whether `provider` is only genai's guess for the client's model: genai falls back to
+    /// Ollama for any name it doesn't recognise, while an explicit `ollama:` / `ollama::` prefix
+    /// really selects Ollama.
+    fn is_ollama_fallback(
+        &self,
+        provider: AdapterKind,
+    ) -> bool {
+        provider == AdapterKind::Ollama && !self.model.to_ascii_lowercase().starts_with("ollama:")
+    }
+
     /// Creates a new `TextToCypherClient`.
     ///
     /// The client includes the built-in, read-only `FalkorDB` Cypher skills by default, so generated
@@ -635,10 +645,29 @@ impl TextToCypherClient {
         if self.llm_endpoint.as_deref().is_some_and(|endpoint| !endpoint.trim().is_empty()) {
             // A custom endpoint is one server implementing the provider of this client's model;
             // asking it once per provider would list its models under every provider.
-            let provider = core::model_provider(&self.model)
-                .ok_or_else(|| format!("Cannot tell which provider '{}' belongs to", self.model))?;
-            let models = self.list_models(provider).await?;
-            return Ok(std::collections::HashMap::from([(provider, models)]));
+            if let Some(provider) = core::model_provider(&self.model).filter(|&p| !self.is_ollama_fallback(p)) {
+                let models = self.list_models(provider).await?;
+                return Ok(std::collections::HashMap::from([(provider, models)]));
+            }
+            // The model name doesn't say which protocol the server speaks (`Qwen/Qwen2.5-7B-Instruct`
+            // on vLLM, say): genai only guesses Ollama. Ask with the OpenAI-compatible protocol and
+            // with Ollama's, and keep whichever answers.
+            let mut found = std::collections::HashMap::new();
+            let mut first_error = None;
+            for provider in [AdapterKind::OpenAI, AdapterKind::Ollama] {
+                match self.list_models(provider).await {
+                    Ok(models) => {
+                        found.insert(provider, models);
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            return match first_error {
+                Some(error) if found.is_empty() => Err(error),
+                _ => Ok(found),
+            };
         }
         let client = core::create_genai_client_with_endpoint(Some(&self.api_key), self.llm_endpoint.as_deref());
         core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await
