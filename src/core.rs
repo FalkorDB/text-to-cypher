@@ -263,7 +263,75 @@ pub fn clean_generated_cypher_response(response: &str) -> String {
     query = strip_explanation_suffix(query);
     query = strip_surrounding_quotes(query);
 
-    query.replace('\n', " ").replace("```", "").trim().to_string()
+    flatten_to_single_line(query).replace("```", "").trim().to_string()
+}
+
+/// What a byte of a Cypher query belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// Executable Cypher.
+    Code,
+    /// A string literal or a backtick-quoted name, quotes included.
+    Literal,
+    /// A `// ...` comment, up to (not including) the line break.
+    LineComment,
+    /// A `/* ... */` comment, delimiters included.
+    BlockComment,
+}
+
+/// Labels every byte of `query` with the [`Region`] it belongs to.
+fn regions(query: &str) -> Vec<Region> {
+    let bytes = query.as_bytes();
+    let mut out = vec![Region::Code; bytes.len()];
+    let mut i = 0;
+    while i < bytes.len() {
+        let (region, end) = match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += if bytes[j] == b'\\' && quote != b'`' { 2 } else { 1 };
+                }
+                (Region::Literal, (j + 1).min(bytes.len()))
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => (
+                Region::LineComment,
+                query[i..].find('\n').map_or(bytes.len(), |offset| i + offset),
+            ),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => (
+                Region::BlockComment,
+                query[i + 2..].find("*/").map_or(bytes.len(), |offset| i + 2 + offset + 2),
+            ),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out[i..end].fill(region);
+        i = end;
+    }
+    out
+}
+
+/// Joins a multi-line query into one line without changing what it does.
+///
+/// Line breaks in code and block comments become spaces. `//` comments are dropped:
+/// once the lines are joined, a comment at the end of one line would otherwise turn every
+/// following line into comment text. String literals, line breaks included, are kept as is.
+fn flatten_to_single_line(query: &str) -> String {
+    let regions = regions(query);
+    let mut out = String::with_capacity(query.len());
+    for (index, c) in query.char_indices() {
+        match regions[index] {
+            Region::LineComment => {}
+            Region::Code | Region::BlockComment if c.is_whitespace() => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            Region::Literal | Region::Code | Region::BlockComment => out.push(c),
+        }
+    }
+    out
 }
 
 /// Matches a leading `FalkorDB` parameter header: an optional `CYPHER` keyword followed by
@@ -1033,5 +1101,33 @@ mod tests {
         for (kind, models) in &all_models {
             assert!(!models.is_empty(), "{kind} should have models");
         }
+    }
+
+    // -- Joining lines keeps the query's meaning (#5)
+
+    #[test]
+    fn clean_generated_cypher_response_drops_line_comments_before_joining_lines() {
+        assert_eq!(
+            clean_generated_cypher_response("```cypher\nMATCH (p:Person) // all people\nRETURN p.name\n```"),
+            "MATCH (p:Person) RETURN p.name"
+        );
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_string_contents() {
+        assert_eq!(
+            clean_generated_cypher_response(
+                "MATCH (s:Site)\nWHERE s.url = 'http://x.io' AND s.note = 'a\nb'\nRETURN s"
+            ),
+            "MATCH (s:Site) WHERE s.url = 'http://x.io' AND s.note = 'a\nb' RETURN s"
+        );
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_block_comments_inline() {
+        assert_eq!(
+            clean_generated_cypher_response("MATCH (n) /* every\nnode */\nRETURN n"),
+            "MATCH (n) /* every node */ RETURN n"
+        );
     }
 }
