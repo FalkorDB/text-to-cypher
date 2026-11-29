@@ -573,6 +573,27 @@ pub fn create_genai_client_for_provider(
     build_genai_client(api_key, llm_endpoint, Some(key_provider))
 }
 
+/// Providers recognised before a single colon (`openai:gpt-4o-mini`). genai itself only
+/// reads `provider::model` and treats a single colon as an Ollama tag (`llama3:8b`), so only
+/// cloud provider names that never start an Ollama tag are listed here, plus `ollama`.
+const SINGLE_COLON_PROVIDERS: [&str; 8] =
+    ["openai", "anthropic", "gemini", "groq", "cohere", "deepseek", "xai", "ollama"];
+
+/// The provider a model name belongs to: `provider::model`, `provider:model` for the providers
+/// in [`SINGLE_COLON_PROVIDERS`], or genai's name-based detection (`gpt-4o` → `OpenAI`).
+#[must_use]
+pub fn model_provider(model: &str) -> Option<AdapterKind> {
+    if !model.contains("::") {
+        if let Some((prefix, _)) = model.split_once(':') {
+            let prefix = prefix.to_ascii_lowercase();
+            if SINGLE_COLON_PROVIDERS.contains(&prefix.as_str()) {
+                return AdapterKind::from_lower_str(&prefix);
+            }
+        }
+    }
+    AdapterKind::from_model(model).ok()
+}
+
 /// Whether an API key issued for `key_provider` may be sent to `adapter`.
 ///
 /// Adapters that are different APIs of the same provider (`OpenAI` and its Responses API,
@@ -1154,5 +1175,24 @@ mod tests {
         for (kind, models) in &all_models {
             assert!(!models.is_empty(), "{kind} should have models");
         }
+    }
+
+    // -- Provider of a model name, and where a custom endpoint applies
+
+    #[test]
+    fn model_provider_reads_single_colon_cloud_providers() {
+        assert_eq!(
+            model_provider("anthropic:claude-3-5-haiku-latest"),
+            Some(AdapterKind::Anthropic)
+        );
+        assert_eq!(model_provider("openai:gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("openai::gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("llama3:8b"), Some(AdapterKind::Ollama));
+        assert_eq!(
+            model_provider("mistral:7b"),
+            Some(AdapterKind::Ollama),
+            "an Ollama tag, not the Mistral cloud"
+        );
     }
 }

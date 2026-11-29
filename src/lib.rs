@@ -642,8 +642,8 @@ impl TextToCypherClient {
     /// uses its default auth (its own environment variable), so an `OpenAI` key never
     /// reaches Anthropic, Google, Groq or any other provider.
     fn model_listing_client(&self) -> genai::Client {
-        AdapterKind::from_model(&self.model).map_or_else(
-            |_| core::create_genai_client_with_endpoint(None, self.llm_endpoint.as_deref()),
+        core::model_provider(&self.model).map_or_else(
+            || core::create_genai_client_with_endpoint(None, self.llm_endpoint.as_deref()),
             |provider| {
                 core::create_genai_client_for_provider(Some(&self.api_key), self.llm_endpoint.as_deref(), provider)
             },
