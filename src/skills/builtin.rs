@@ -64,24 +64,50 @@ pub(super) fn is_write_skill(id: &str) -> bool {
     WRITE_SKILL_IDS.contains(&id)
 }
 
-/// Returns true if any fenced code block in `content` contains a Cypher write/DDL clause.
+/// Returns true if any code block in `content` contains a Cypher write/DDL clause.
 ///
-/// Only fenced code blocks are scanned (not prose), so a read-only skill whose notes merely *mention*
-/// write clauses (e.g. "writes such as CREATE are rejected") is not misclassified. This complements the
-/// [`is_write_skill`] ID denylist with a best-effort content check for arbitrary external skills; the
-/// hard read-only boundary remains `GRAPH.RO_QUERY` at execution time.
+/// Code blocks are the Markdown ones: fenced with ```` ``` ```` or `~~~` (three or more), and indented
+/// by four spaces or a tab. Only code is scanned (not prose), so a read-only skill whose notes merely
+/// *mention* write clauses (e.g. "writes such as CREATE are rejected") is not misclassified. This
+/// complements the [`is_write_skill`] ID denylist with a best-effort content check for arbitrary
+/// external skills; the hard read-only boundary remains `GRAPH.RO_QUERY` at execution time.
 #[must_use]
 pub(super) fn teaches_write_cypher(content: &str) -> bool {
     const WRITE_CLAUSES: &[&str] = &["CREATE", "MERGE", "DELETE", "SET", "REMOVE", "DROP"];
-    let mut in_code_block = false;
-    for segment in content.split("```") {
-        if in_code_block {
-            let normalized = segment.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), " ");
-            if normalized.split_whitespace().any(|word| WRITE_CLAUSES.contains(&word)) {
+    let has_write_clause = |code: &str| {
+        let normalized = code.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), " ");
+        normalized.split_whitespace().any(|word| WRITE_CLAUSES.contains(&word))
+    };
+
+    // The open fence's character and length; a fence closes on the same character, at least as long.
+    let mut fence: Option<(char, usize)> = None;
+    let mut previous_blank = true;
+    let mut in_indented_block = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        let fence_marker = ['`', '~'].into_iter().find_map(|c| {
+            let run = trimmed.chars().take_while(|&x| x == c).count();
+            (run >= 3).then_some((c, run))
+        });
+
+        if let Some((open_char, open_len)) = fence {
+            if fence_marker.is_some_and(|(c, len)| c == open_char && len >= open_len) {
+                fence = None;
+            } else if has_write_clause(line) {
+                return true;
+            }
+        } else if let Some(marker) = fence_marker {
+            fence = Some(marker);
+            in_indented_block = false;
+        } else {
+            let indented = line.starts_with("    ") || line.starts_with('\t');
+            // An indented code block starts after a blank line (it can't interrupt a paragraph).
+            in_indented_block = indented && !trimmed.is_empty() && (previous_blank || in_indented_block);
+            if in_indented_block && has_write_clause(line) {
                 return true;
             }
         }
-        in_code_block = !in_code_block;
+        previous_blank = trimmed.is_empty();
     }
     false
 }
@@ -176,5 +202,34 @@ mod tests {
         assert!(!teaches_write_cypher(
             "```cypher\nMATCH (n) RETURN n.subset, n.created_at\n```"
         ));
+    }
+
+    // -- Every kind of Markdown code block is scanned (#11)
+
+    #[test]
+    fn teaches_write_cypher_scans_tilde_fences() {
+        assert!(teaches_write_cypher(
+            "Example:\n~~~cypher\nMATCH (n) DETACH DELETE n\n~~~\n"
+        ));
+        assert!(teaches_write_cypher("~~~~\nCREATE (n:X)\n~~~~\n"));
+    }
+
+    #[test]
+    fn teaches_write_cypher_scans_indented_code_blocks() {
+        assert!(teaches_write_cypher("Run this:\n\n    MATCH (n) DETACH DELETE n\n"));
+        assert!(teaches_write_cypher("Run this:\n\n\tMERGE (n:X)\n"));
+    }
+
+    #[test]
+    fn teaches_write_cypher_still_ignores_prose_and_reads() {
+        // Indented continuation of a paragraph is prose, not code (it can't start a code block).
+        assert!(!teaches_write_cypher(
+            "Writes such as CREATE or DELETE\n    are rejected in read-only mode.\n"
+        ));
+        assert!(!teaches_write_cypher(
+            "~~~cypher\nMATCH (n) RETURN n\n~~~\nNote: SET is not allowed.\n"
+        ));
+        // A ``` line inside a ~~~ fence doesn't close it.
+        assert!(teaches_write_cypher("~~~\n```\nCREATE (n)\n~~~\n"));
     }
 }
