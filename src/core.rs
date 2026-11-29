@@ -453,30 +453,33 @@ const QUERY_START_KEYWORDS: [&str; 9] = [
 /// case, or starts a line, or follows a colon. If no keyword qualifies, the earliest one
 /// is used, as before.
 fn trim_to_first_cypher_keyword(query: &str) -> &str {
-    let trimmed = query.trim_start();
+    // Comments before the query are skipped: `// RETURN is a note\nMATCH ...`, `/* scan */ match ...`.
+    let trimmed = skip_leading_comments(query);
     if starts_with_cypher_keyword(trimmed) || param_header_regex().is_match(trimmed) {
         return trimmed;
     }
 
+    // Prose isn't tokenised as Cypher: an apostrophe in "Here's the query:" is not a string
+    // delimiter. Only whole `//` comment lines are left out, so a keyword in such a line is
+    // never taken as the start of the query.
     let lower = trimmed.to_ascii_lowercase();
-    let regions = regions(trimmed);
-    // Keywords inside comments or strings never start the query.
+    let in_comment_line = |index: usize| {
+        let line_start = trimmed[..index].rfind('\n').map_or(0, |newline| newline + 1);
+        trimmed[line_start..].trim_start().starts_with("//")
+    };
     let candidates: Vec<(usize, &str)> = QUERY_START_KEYWORDS
         .iter()
         .flat_map(|keyword| find_words(&lower, keyword).map(move |index| (index, *keyword)))
-        .filter(|&(index, _)| regions[index] == Region::Code)
+        .filter(|&(index, _)| !in_comment_line(index))
         .filter(|&(index, keyword)| keyword != "load" || is_load_csv(&lower[index..]))
         .collect();
     let looks_like_clause = |&(index, keyword): &(usize, &str)| {
         let written = &trimmed[index..index + keyword.len()];
-        // Comments before the keyword don't count as prose: `/* scan */ match (n) ...`.
-        let before: String = trimmed[..index]
-            .char_indices()
-            .filter(|&(i, _)| regions[i] == Region::Code)
-            .map(|(_, c)| c)
-            .collect();
-        let before = before.trim_end_matches([' ', '\t']);
-        written.bytes().all(|byte| byte.is_ascii_uppercase()) || before.is_empty() || before.ends_with(['\n', ':'])
+        let before = trimmed[..index].trim_end_matches([' ', '\t']);
+        written.bytes().all(|byte| byte.is_ascii_uppercase())
+            || before.is_empty()
+            || before.ends_with(['\n', ':'])
+            || before.ends_with("*/")
     };
 
     candidates
@@ -486,6 +489,23 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
         .min()
         .or_else(|| candidates.iter().map(|&(index, _)| index).min())
         .map_or(trimmed, |index| &trimmed[index..])
+}
+
+/// `query` without the whitespace and `//` / `/* */` comments it starts with.
+fn skip_leading_comments(query: &str) -> &str {
+    let mut rest = query.trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.find('\n').map_or("", |newline| &comment[newline + 1..]).trim_start();
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            let Some(end) = comment.find("*/") else {
+                return rest;
+            };
+            rest = comment[end + 2..].trim_start();
+        } else {
+            return rest;
+        }
+    }
 }
 
 fn starts_with_cypher_keyword(query: &str) -> bool {
@@ -1306,5 +1326,23 @@ mod tests {
         ] {
             assert_eq!(clean_generated_cypher_response(query), query.replace('\t', " "));
         }
+    }
+
+    // -- An apostrophe in prose is not a string delimiter
+
+    #[test]
+    fn clean_generated_cypher_response_handles_contractions_in_prose() {
+        assert_eq!(
+            clean_generated_cypher_response("Here's the query:\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("It's simple: MATCH (p:Person) WHERE p.name = 'Ann' RETURN p"),
+            "MATCH (p:Person) WHERE p.name = 'Ann' RETURN p"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Here's what I'd run:\n// RETURN is only a note\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
     }
 }
