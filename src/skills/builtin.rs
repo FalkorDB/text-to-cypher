@@ -80,7 +80,8 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
     };
 
     // The open fence's character and length; a fence closes on the same character, at least as long.
-    // The open fence's character, length and indentation.
+    // The open fence's character, length and the indentation of the block it sits in: 0 at top
+    // level, the fence's own indentation inside a list item.
     let mut fence: Option<(char, usize, usize)> = None;
     // Whether the previous line left a paragraph open. Indented code can't interrupt a paragraph
     // (an indented line there is a continuation of the text), but it may follow a blank line or
@@ -104,8 +105,8 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
         });
 
         if let Some((open_char, open_len, open_indent)) = fence {
-            // A closer matches the opener and sits less than four columns deeper than it; deeper,
-            // it is code inside the block.
+            // A closer matches the opener and is indented less than four columns within the block
+            // the fence sits in (at most three spaces at top level); deeper, it is code.
             let closes = fence_marker.is_some_and(|(c, len, blank_after)| {
                 c == open_char && len >= open_len && blank_after && indent < open_indent + 4
             });
@@ -122,7 +123,8 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
         // the indentation belongs to the item. Otherwise four columns make it indented code (or,
         // after a paragraph, a continuation of the text).
         if let Some((c, len, _)) = fence_marker.filter(|_| indent < 4 || in_list_item) {
-            fence = Some((c, len, indent));
+            let container_indent = if indent < 4 { 0 } else { indent };
+            fence = Some((c, len, container_indent));
             paragraph_open = false;
         } else if trimmed.is_empty() {
             // A list item continues across blank lines; a paragraph doesn't.
@@ -335,6 +337,13 @@ mod tests {
     fn a_closer_indented_four_columns_deeper_is_code() {
         assert!(teaches_write_cypher("~~~\n    ~~~\nCREATE (n)\n~~~\n"));
         assert!(teaches_write_cypher("```\n        ```\nMATCH (n) DELETE n\n```\n"));
+        assert!(
+            teaches_write_cypher("   ~~~\n    ~~~\nCREATE (n)\n~~~\n"),
+            "top-level closers allow at most three spaces"
+        );
+        assert!(!teaches_write_cypher(
+            "   ~~~\nMATCH (n) RETURN n\n   ~~~\nNote: SET is not allowed.\n"
+        ));
     }
 
     #[test]
