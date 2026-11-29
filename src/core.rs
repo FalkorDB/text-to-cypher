@@ -590,6 +590,27 @@ pub fn create_genai_client_with_endpoint(
 /// Why building a `GenAI` client can panic: `genai` reports a failure to build its HTTP client.
 const GENAI_CLIENT_BUILD_FAILED: &str = "failed to build the GenAI HTTP client";
 
+/// Providers recognised before a single colon (`openai:gpt-4o-mini`). genai itself only
+/// reads `provider::model` and treats a single colon as an Ollama tag (`llama3:8b`), so only
+/// cloud provider names that never start an Ollama tag are listed here, plus `ollama`.
+const SINGLE_COLON_PROVIDERS: [&str; 8] =
+    ["openai", "anthropic", "gemini", "groq", "cohere", "deepseek", "xai", "ollama"];
+
+/// The provider a model name belongs to: `provider::model`, `provider:model` for the providers
+/// in [`SINGLE_COLON_PROVIDERS`], or genai's name-based detection (`gpt-4o` → `OpenAI`).
+#[must_use]
+pub fn model_provider(model: &str) -> Option<AdapterKind> {
+    if !model.contains("::") {
+        if let Some((prefix, _)) = model.split_once(':') {
+            let prefix = prefix.to_ascii_lowercase();
+            if SINGLE_COLON_PROVIDERS.contains(&prefix.as_str()) {
+                return AdapterKind::from_lower_str(&prefix);
+            }
+        }
+    }
+    AdapterKind::from_model(model).ok()
+}
+
 fn normalize_llm_endpoint(endpoint: &str) -> Option<String> {
     let endpoint = endpoint.trim();
     if endpoint.is_empty() {
@@ -1106,6 +1127,37 @@ mod tests {
         let endpoint = serve_model_list(&["m"]).await;
         let client =
             crate::TextToCypherClient::new("openai::m", "k", "falkor://127.0.0.1:6379").with_llm_endpoint(endpoint);
+        let all = client.list_all_models().await.unwrap();
+        assert_eq!(
+            all,
+            std::collections::HashMap::from([(AdapterKind::OpenAI, vec!["m".to_string()])])
+        );
+    }
+
+    // -- A custom endpoint is listed under the provider of a provider:model name
+
+    #[test]
+    fn model_provider_reads_single_colon_cloud_providers() {
+        assert_eq!(
+            model_provider("anthropic:claude-3-5-haiku-latest"),
+            Some(AdapterKind::Anthropic)
+        );
+        assert_eq!(model_provider("openai:gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("openai::gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("llama3:8b"), Some(AdapterKind::Ollama));
+        assert_eq!(
+            model_provider("mistral:7b"),
+            Some(AdapterKind::Ollama),
+            "an Ollama tag, not the Mistral cloud"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_lists_a_custom_endpoint_under_a_single_colon_provider() {
+        let endpoint = serve_model_list(&["m"]).await;
+        let client =
+            crate::TextToCypherClient::new("openai:m", "k", "falkor://127.0.0.1:6379").with_llm_endpoint(endpoint);
         let all = client.list_all_models().await.unwrap();
         assert_eq!(
             all,

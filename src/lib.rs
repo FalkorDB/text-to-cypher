@@ -635,8 +635,8 @@ impl TextToCypherClient {
         if self.llm_endpoint.as_deref().is_some_and(|endpoint| !endpoint.trim().is_empty()) {
             // A custom endpoint is one server implementing the provider of this client's model;
             // asking it once per provider would list its models under every provider.
-            let provider = AdapterKind::from_model(&self.model)
-                .map_err(|e| format!("Cannot tell which provider '{}' belongs to: {e}", self.model))?;
+            let provider = core::model_provider(&self.model)
+                .ok_or_else(|| format!("Cannot tell which provider '{}' belongs to", self.model))?;
             let models = self.list_models(provider).await?;
             return Ok(std::collections::HashMap::from([(provider, models)]));
         }
