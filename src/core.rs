@@ -891,6 +891,10 @@ pub async fn list_adapter_models_with_endpoint(
 /// [`list_adapter_models`]), so providers with a curated list still return models even
 /// when no matching API key is configured.
 ///
+/// Every provider is queried with `client`, so a key given to [`create_genai_client`] is sent
+/// to all of them. To keep a key with its own provider, build the client with
+/// [`create_genai_client_for_provider`] (as `TextToCypherClient::list_all_models` does).
+///
 /// # Arguments
 ///
 /// * `client` - The `GenAI` client
