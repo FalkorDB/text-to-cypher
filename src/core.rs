@@ -430,6 +430,17 @@ fn strip_surrounding_quotes(mut query: &str) -> &str {
     }
 }
 
+/// Clause keywords a generated query can start with. `LOAD` only counts as `LOAD CSV`.
+const QUERY_START_KEYWORDS: [&str; 9] = [
+    "match", "optional", "call", "return", "with", "unwind", "create", "merge", "load",
+];
+
+/// Drops prose the model wrote before the query (`Here is the query: MATCH ...`).
+///
+/// Clause keywords are also ordinary English words ("return every person", "with a
+/// filter"), so a keyword only marks the start of the query when it is written in upper
+/// case, or starts a line, or follows a colon. If no keyword qualifies, the earliest one
+/// is used, as before.
 fn trim_to_first_cypher_keyword(query: &str) -> &str {
     let trimmed = query.trim_start();
     if starts_with_cypher_keyword(trimmed) || param_header_regex().is_match(trimmed) {
@@ -437,25 +448,48 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    ["match", "optional", "call", "return", "with", "unwind", "create", "merge"]
+    let candidates: Vec<(usize, &str)> = QUERY_START_KEYWORDS
         .iter()
-        .filter_map(|keyword| find_word(&lower, keyword))
+        .flat_map(|keyword| find_words(&lower, keyword).map(move |index| (index, *keyword)))
+        .filter(|&(index, keyword)| keyword != "load" || is_load_csv(&lower[index..]))
+        .collect();
+    let looks_like_clause = |&(index, keyword): &(usize, &str)| {
+        let written = &trimmed[index..index + keyword.len()];
+        let before = trimmed[..index].trim_end_matches([' ', '\t']);
+        written.bytes().all(|byte| byte.is_ascii_uppercase()) || before.is_empty() || before.ends_with(['\n', ':'])
+    };
+
+    candidates
+        .iter()
+        .filter(|candidate| looks_like_clause(candidate))
+        .map(|&(index, _)| index)
         .min()
+        .or_else(|| candidates.iter().map(|&(index, _)| index).min())
         .map_or(trimmed, |index| &trimmed[index..])
 }
 
 fn starts_with_cypher_keyword(query: &str) -> bool {
     let lower = query.to_ascii_lowercase();
-    ["match", "optional", "call", "return", "with", "unwind", "create", "merge"]
-        .iter()
-        .any(|keyword| lower.starts_with(keyword) && is_word_boundary(&lower, keyword.len()))
+    QUERY_START_KEYWORDS.iter().any(|keyword| {
+        lower.starts_with(keyword)
+            && is_word_boundary(&lower, keyword.len())
+            && (*keyword != "load" || is_load_csv(&lower))
+    })
 }
 
-fn find_word(
-    haystack: &str,
-    needle: &str,
-) -> Option<usize> {
-    haystack.match_indices(needle).find_map(|(index, _)| {
+/// Whether `lower` (lower-cased) starts with `load csv`.
+fn is_load_csv(lower: &str) -> bool {
+    lower
+        .strip_prefix("load")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with("csv"))
+}
+
+/// Byte offsets of every whole-word occurrence of `needle` in `haystack`.
+fn find_words<'a>(
+    haystack: &'a str,
+    needle: &'a str,
+) -> impl Iterator<Item = usize> + 'a {
+    haystack.match_indices(needle).filter_map(move |(index, _)| {
         let before_is_boundary = index == 0 || is_word_boundary(haystack, index - 1);
         let after_is_boundary = is_word_boundary(haystack, index + needle.len());
         (before_is_boundary && after_is_boundary).then_some(index)
@@ -1166,5 +1200,26 @@ mod tests {
             clean_generated_cypher_response("MATCH (n) RETURN n\nRationale: all nodes"),
             "MATCH (n) RETURN n"
         );
+    }
+
+    // -- Prose words are not mistaken for the start of the query (#6)
+
+    #[test]
+    fn clean_generated_cypher_response_skips_keywords_used_as_english_words() {
+        assert_eq!(
+            clean_generated_cypher_response("Here is a query to return every person: MATCH (p:Person) RETURN p.name"),
+            "MATCH (p:Person) RETURN p.name"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Sure, with this one\nmatch (n) return n"),
+            "match (n) return n"
+        );
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_load_csv_queries() {
+        let query = "LOAD CSV WITH HEADERS FROM 'file://x.csv' AS row RETURN row.name";
+        assert_eq!(clean_generated_cypher_response(query), query);
+        assert_eq!(clean_generated_cypher_response(&format!("Here you go: {query}")), query);
     }
 }
