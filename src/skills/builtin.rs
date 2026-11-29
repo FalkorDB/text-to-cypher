@@ -64,26 +64,107 @@ pub(super) fn is_write_skill(id: &str) -> bool {
     WRITE_SKILL_IDS.contains(&id)
 }
 
-/// Returns true if any fenced code block in `content` contains a Cypher write/DDL clause.
+/// Returns true if any code block in `content` contains a Cypher write/DDL clause.
 ///
-/// Only fenced code blocks are scanned (not prose), so a read-only skill whose notes merely *mention*
-/// write clauses (e.g. "writes such as CREATE are rejected") is not misclassified. This complements the
-/// [`is_write_skill`] ID denylist with a best-effort content check for arbitrary external skills; the
-/// hard read-only boundary remains `GRAPH.RO_QUERY` at execution time.
+/// Code blocks are the Markdown ones: fenced with ```` ``` ```` or `~~~` (three or more), and indented
+/// by four spaces or a tab. Only code is scanned (not prose), so a read-only skill whose notes merely
+/// *mention* write clauses (e.g. "writes such as CREATE are rejected") is not misclassified. This
+/// complements the [`is_write_skill`] ID denylist with a best-effort content check for arbitrary
+/// external skills; the hard read-only boundary remains `GRAPH.RO_QUERY` at execution time.
 #[must_use]
 pub(super) fn teaches_write_cypher(content: &str) -> bool {
     const WRITE_CLAUSES: &[&str] = &["CREATE", "MERGE", "DELETE", "SET", "REMOVE", "DROP"];
-    let mut in_code_block = false;
-    for segment in content.split("```") {
-        if in_code_block {
-            let normalized = segment.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), " ");
-            if normalized.split_whitespace().any(|word| WRITE_CLAUSES.contains(&word)) {
+    let has_write_clause = |code: &str| {
+        let normalized = code.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), " ");
+        normalized.split_whitespace().any(|word| WRITE_CLAUSES.contains(&word))
+    };
+
+    // The open fence's character and length; a fence closes on the same character, at least as long.
+    // The open fence's character, length and the indentation of the block it sits in: 0 at top
+    // level, the fence's own indentation inside a list item.
+    let mut fence: Option<(char, usize, usize)> = None;
+    // Whether the previous line left a paragraph open. Indented code can't interrupt a paragraph
+    // (an indented line there is a continuation of the text), but it may follow a blank line or
+    // a heading.
+    let mut paragraph_open = false;
+    // Whether the text being read belongs to a list item (`- ...`, `1. ...`), whose content is
+    // indented: there a fence may be indented four or more columns.
+    let mut in_list_item = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        // Indentation in columns; a tab advances to the next multiple of four.
+        let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t')).fold(0, |columns, c| {
+            if c == '\t' { columns / 4 * 4 + 4 } else { columns + 1 }
+        });
+        // A run of 3+ ` or ~; `blank_after` tells whether only spaces or tabs follow it, which a
+        // closing fence requires.
+        let fence_marker = ['`', '~'].into_iter().find_map(|c| {
+            let run = trimmed.chars().take_while(|&x| x == c).count();
+            let blank_after = trimmed[run * c.len_utf8()..].trim_matches([' ', '\t']).is_empty();
+            (run >= 3).then_some((c, run, blank_after))
+        });
+
+        if let Some((open_char, open_len, open_indent)) = fence {
+            // A closer matches the opener and is indented less than four columns within the block
+            // the fence sits in (at most three spaces at top level); deeper, it is code.
+            let closes = fence_marker.is_some_and(|(c, len, blank_after)| {
+                c == open_char && len >= open_len && blank_after && indent < open_indent + 4
+            });
+            if closes {
+                fence = None;
+            } else if has_write_clause(line) {
                 return true;
             }
+            paragraph_open = false;
+            continue;
         }
-        in_code_block = !in_code_block;
+
+        // A fence opens when indented fewer than four columns, or deeper inside a list item, where
+        // the indentation belongs to the item. Otherwise four columns make it indented code (or,
+        // after a paragraph, a continuation of the text). A backtick opener's info string can't
+        // contain backticks: ```example``` on one line is inline code, not a fence.
+        let valid_opener = |&(c, len, _): &(char, usize, bool)| {
+            (indent < 4 || in_list_item) && (c != '`' || !trimmed[len..].contains('`'))
+        };
+        if let Some((c, len, _)) = fence_marker.filter(valid_opener) {
+            let container_indent = if indent < 4 { 0 } else { indent };
+            fence = Some((c, len, container_indent));
+            paragraph_open = false;
+        } else if trimmed.is_empty() {
+            // A list item continues across blank lines; a paragraph doesn't.
+            paragraph_open = false;
+        } else if indent >= 4 {
+            // Indented code, unless it continues the open paragraph (or list item).
+            if !paragraph_open && has_write_clause(line) {
+                return true;
+            }
+        } else {
+            // Text: a heading doesn't leave a paragraph open, anything else does.
+            paragraph_open = !is_atx_heading(trimmed);
+            in_list_item = is_list_item(trimmed);
+        }
     }
     false
+}
+
+/// Whether a line (without its indentation) is a Markdown heading: one to six `#` followed by a
+/// space, a tab or the end of the line (`#hashtag` and `#1 rule` are text).
+fn is_atx_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|c| c == ' ' || c == '\t')
+}
+
+/// Whether a line (without its indentation) starts a Markdown list item: `-`, `*` or `+`, or a
+/// number followed by `.` or `)`, then a space.
+fn is_list_item(trimmed: &str) -> bool {
+    let after_marker = trimmed.strip_prefix(['-', '*', '+']).or_else(|| {
+        let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+        (1..=9)
+            .contains(&digits)
+            .then(|| trimmed[digits..].strip_prefix(['.', ')']))
+            .flatten()
+    });
+    after_marker.is_some_and(|rest| rest.starts_with([' ', '\t']))
 }
 
 /// Parse the embedded skills into a map keyed by stable ID.
@@ -176,5 +257,136 @@ mod tests {
         assert!(!teaches_write_cypher(
             "```cypher\nMATCH (n) RETURN n.subset, n.created_at\n```"
         ));
+    }
+
+    // -- Every kind of Markdown code block is scanned (#11)
+
+    #[test]
+    fn teaches_write_cypher_scans_tilde_fences() {
+        assert!(teaches_write_cypher(
+            "Example:\n~~~cypher\nMATCH (n) DETACH DELETE n\n~~~\n"
+        ));
+        assert!(teaches_write_cypher("~~~~\nCREATE (n:X)\n~~~~\n"));
+    }
+
+    #[test]
+    fn teaches_write_cypher_scans_indented_code_blocks() {
+        assert!(teaches_write_cypher("Run this:\n\n    MATCH (n) DETACH DELETE n\n"));
+        assert!(teaches_write_cypher("Run this:\n\n\tMERGE (n:X)\n"));
+    }
+
+    #[test]
+    fn teaches_write_cypher_still_ignores_prose_and_reads() {
+        // Indented continuation of a paragraph is prose, not code (it can't start a code block).
+        assert!(!teaches_write_cypher(
+            "Writes such as CREATE or DELETE\n    are rejected in read-only mode.\n"
+        ));
+        assert!(!teaches_write_cypher(
+            "~~~cypher\nMATCH (n) RETURN n\n~~~\nNote: SET is not allowed.\n"
+        ));
+        // A ``` line inside a ~~~ fence doesn't close it.
+        assert!(teaches_write_cypher("~~~\n```\nCREATE (n)\n~~~\n"));
+    }
+
+    // -- Fences follow Markdown's rules for indentation and closing
+
+    #[test]
+    fn a_closing_fence_must_have_nothing_after_it() {
+        assert!(teaches_write_cypher("```\n```not-a-closer\nCREATE (n)\n```\n"));
+        assert!(teaches_write_cypher("~~~\n~~~ still code\nMATCH (n) DELETE n\n~~~\n"));
+        assert!(!teaches_write_cypher(
+            "~~~cypher\nMATCH (n) RETURN n\n~~~  \nNote: SET is not allowed.\n"
+        ));
+    }
+
+    #[test]
+    fn fences_indented_four_columns_are_code_not_fences() {
+        assert!(!teaches_write_cypher("    ~~~\n\nNote: CREATE is forbidden.\n"));
+        assert!(!teaches_write_cypher("\t```\n\nWrites such as DELETE are rejected.\n"));
+        assert!(
+            teaches_write_cypher("   ~~~\nCREATE (n)\n~~~\n"),
+            "three spaces still open a fence"
+        );
+    }
+
+    // -- List items, tab stops and headings
+
+    #[test]
+    fn teaches_write_cypher_scans_fences_inside_list_items() {
+        assert!(teaches_write_cypher(
+            "1. Example:\n    ```cypher\n    CREATE (n:X)\n    ```\n"
+        ));
+        assert!(teaches_write_cypher(
+            "- Example:\n    ~~~\n    MATCH (n) DELETE n\n    ~~~\n"
+        ));
+    }
+
+    #[test]
+    fn teaches_write_cypher_counts_indentation_in_columns() {
+        assert!(teaches_write_cypher("Example:\n\n \tCREATE (n:X)\n"));
+        assert!(teaches_write_cypher("Example:\n\n  \tMERGE (n:X)\n"));
+    }
+
+    #[test]
+    fn teaches_write_cypher_scans_indented_code_after_a_heading() {
+        assert!(teaches_write_cypher("# Example\n    CREATE (n:X)\n"));
+        assert!(!teaches_write_cypher(
+            "Some prose about CREATE\n    continued here, not code.\n"
+        ));
+    }
+
+    // -- Closers can't be indented code; the indented-fence exception is for list items only
+
+    #[test]
+    fn a_closer_indented_four_columns_deeper_is_code() {
+        assert!(teaches_write_cypher("~~~\n    ~~~\nCREATE (n)\n~~~\n"));
+        assert!(teaches_write_cypher("```\n        ```\nMATCH (n) DELETE n\n```\n"));
+        assert!(
+            teaches_write_cypher("   ~~~\n    ~~~\nCREATE (n)\n~~~\n"),
+            "top-level closers allow at most three spaces"
+        );
+        assert!(
+            !teaches_write_cypher("```example```\n\nNote: SET is forbidden.\n"),
+            "inline code, not a fence"
+        );
+        assert!(teaches_write_cypher("```cypher\nCREATE (n)\n```\n"));
+        assert!(
+            teaches_write_cypher("~~~ a`b\nCREATE (n)\n~~~\n"),
+            "tilde info strings may hold backticks"
+        );
+        assert!(!teaches_write_cypher(
+            "   ~~~\nMATCH (n) RETURN n\n   ~~~\nNote: SET is not allowed.\n"
+        ));
+    }
+
+    #[test]
+    fn indented_fences_after_prose_are_not_fences() {
+        assert!(!teaches_write_cypher(
+            "Some prose\n    ~~~\nNote: SET is not allowed.\n"
+        ));
+        assert!(teaches_write_cypher(
+            "1. Example:\n\n    ```cypher\n    CREATE (n:X)\n    ```\n"
+        ));
+        for item in ["- item", "* item", "+ item", "12. item", "3) item"] {
+            assert!(is_list_item(item), "{item}");
+        }
+        for text in ["-item", "1.5 percent", "Note: x", "#1 rule"] {
+            assert!(!is_list_item(text), "{text}");
+        }
+    }
+
+    // -- Only real headings end a paragraph
+
+    #[test]
+    fn only_atx_headings_end_a_paragraph() {
+        assert!(!teaches_write_cypher(
+            "Read-only notes\n    # comments\n    SET is forbidden.\n"
+        ));
+        assert!(!teaches_write_cypher(
+            "Read-only notes\n#1 rule\n    SET is forbidden.\n"
+        ));
+        assert!(!teaches_write_cypher("Notes\n#hashtag\n    SET is forbidden.\n"));
+        assert!(teaches_write_cypher("# Example\n    CREATE (n:X)\n"));
+        assert!(teaches_write_cypher("###### Example\n    CREATE (n:X)\n"));
     }
 }
