@@ -590,6 +590,27 @@ pub fn create_genai_client_with_endpoint(
 /// Why building a `GenAI` client can panic: `genai` reports a failure to build its HTTP client.
 const GENAI_CLIENT_BUILD_FAILED: &str = "failed to build the GenAI HTTP client";
 
+/// Providers recognised before a single colon (`openai:gpt-4o-mini`). genai itself only
+/// reads `provider::model` and treats a single colon as an Ollama tag (`llama3:8b`), so only
+/// cloud provider names that never start an Ollama tag are listed here, plus `ollama`.
+const SINGLE_COLON_PROVIDERS: [&str; 8] =
+    ["openai", "anthropic", "gemini", "groq", "cohere", "deepseek", "xai", "ollama"];
+
+/// The provider a model name belongs to: `provider::model`, `provider:model` for the providers
+/// in [`SINGLE_COLON_PROVIDERS`], or genai's name-based detection (`gpt-4o` → `OpenAI`).
+#[must_use]
+pub fn model_provider(model: &str) -> Option<AdapterKind> {
+    if !model.contains("::") {
+        if let Some((prefix, _)) = model.split_once(':') {
+            let prefix = prefix.to_ascii_lowercase();
+            if SINGLE_COLON_PROVIDERS.contains(&prefix.as_str()) {
+                return AdapterKind::from_lower_str(&prefix);
+            }
+        }
+    }
+    AdapterKind::from_model(model).ok()
+}
+
 fn normalize_llm_endpoint(endpoint: &str) -> Option<String> {
     let endpoint = endpoint.trim();
     if endpoint.is_empty() {
@@ -772,10 +793,16 @@ pub async fn list_adapter_models(
 
 /// Lists available model names for a specific AI provider with an optional endpoint override.
 ///
+/// Without an endpoint override, the provider's live list is merged with the curated static
+/// catalog, which is also the fallback when the live listing fails. With an override, the
+/// result is exactly what that endpoint serves: the curated catalog describes the provider's
+/// own service, not a custom server, so it is neither merged in nor used as a fallback.
+///
 /// # Errors
 ///
-/// Returns an error only when the dynamic listing fails *and* no curated static models
-/// exist for the provider.
+/// Without an endpoint override, returns an error only when the dynamic listing fails *and*
+/// no curated static models exist for the provider. With an override, returns an error
+/// whenever the endpoint can't be listed (for example, it is unreachable).
 pub async fn list_adapter_models_with_endpoint(
     adapter_kind: AdapterKind,
     client: &GenAiClient,
@@ -784,7 +811,14 @@ pub async fn list_adapter_models_with_endpoint(
     let statics = crate::models_catalog::static_models(adapter_kind);
     let endpoint = llm_endpoint.and_then(normalize_llm_endpoint).map(Endpoint::from_owned);
 
-    match client.all_model_names(adapter_kind, (endpoint, None::<AuthData>)).await {
+    if let Some(endpoint) = endpoint {
+        return client
+            .all_model_names(adapter_kind, (Some(endpoint), None::<AuthData>))
+            .await
+            .map_err(|e| format!("Failed to fetch models for {adapter_kind} from the custom endpoint: {e}").into());
+    }
+
+    match client.all_model_names(adapter_kind, (None, None::<AuthData>)).await {
         Ok(dynamic) => Ok(crate::models_catalog::merge_models(dynamic, statics)),
         Err(e) => crate::models_catalog::static_fallback(statics).map_or_else(
             || Err(format!("Failed to fetch models for {adapter_kind}: {e}").into()),
@@ -839,6 +873,11 @@ pub async fn list_all_models(
 }
 
 /// Lists all available models across all supported AI providers with an optional endpoint override.
+///
+/// With an endpoint override every provider is asked the same endpoint, so its models can
+/// appear under several providers; to list a custom endpoint, prefer
+/// [`list_adapter_models_with_endpoint`] for the provider the endpoint implements (as
+/// `TextToCypherClient::list_all_models` does).
 ///
 /// # Errors
 ///
@@ -1033,5 +1072,164 @@ mod tests {
         for (kind, models) in &all_models {
             assert!(!models.is_empty(), "{kind} should have models");
         }
+    }
+
+    // -- Model listing with a custom endpoint returns what that endpoint serves (#30)
+
+    /// Starts an OpenAI-compatible server on localhost that answers every request with a
+    /// model list containing only `ids`, and returns its base URL.
+    async fn serve_model_list(ids: &[&str]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let data: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id, "object": "model"})).collect();
+        let body = serde_json::json!({"object": "list", "data": data}).to_string();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut request = vec![0_u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{address}/v1/")
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_listing_returns_only_the_endpoints_models() {
+        let endpoint = serve_model_list(&["m"]).await;
+        let client = create_genai_client_with_endpoint(Some("k"), Some(&endpoint));
+        let models = list_adapter_models_with_endpoint(AdapterKind::OpenAI, &client, Some(&endpoint))
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["m".to_string()], "no curated OpenAI models mixed in");
+    }
+
+    #[tokio::test]
+    async fn unreachable_custom_endpoint_is_an_error_not_the_curated_list() {
+        let endpoint = "http://127.0.0.1:1/";
+        let client = create_genai_client_with_endpoint(Some("k"), Some(endpoint));
+        let result = list_adapter_models_with_endpoint(AdapterKind::OpenAI, &client, Some(endpoint)).await;
+        let error = result.expect_err("an unreachable endpoint must not return the curated catalog");
+        assert!(error.to_string().contains("custom endpoint"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn client_lists_a_custom_endpoint_under_its_own_provider_only() {
+        let endpoint = serve_model_list(&["m"]).await;
+        let client =
+            crate::TextToCypherClient::new("openai::m", "k", "falkor://127.0.0.1:6379").with_llm_endpoint(endpoint);
+        let all = client.list_all_models().await.unwrap();
+        assert_eq!(
+            all,
+            std::collections::HashMap::from([(AdapterKind::OpenAI, vec!["m".to_string()])])
+        );
+    }
+
+    // -- A custom endpoint is listed under the provider of a provider:model name
+
+    #[test]
+    fn model_provider_reads_single_colon_cloud_providers() {
+        assert_eq!(
+            model_provider("anthropic:claude-3-5-haiku-latest"),
+            Some(AdapterKind::Anthropic)
+        );
+        assert_eq!(model_provider("openai:gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("openai::gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("gpt-4o-mini"), Some(AdapterKind::OpenAI));
+        assert_eq!(model_provider("llama3:8b"), Some(AdapterKind::Ollama));
+        assert_eq!(
+            model_provider("mistral:7b"),
+            Some(AdapterKind::Ollama),
+            "an Ollama tag, not the Mistral cloud"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_lists_a_custom_endpoint_under_a_single_colon_provider() {
+        let endpoint = serve_model_list(&["m"]).await;
+        let client =
+            crate::TextToCypherClient::new("openai:m", "k", "falkor://127.0.0.1:6379").with_llm_endpoint(endpoint);
+        let all = client.list_all_models().await.unwrap();
+        assert_eq!(
+            all,
+            std::collections::HashMap::from([(AdapterKind::OpenAI, vec!["m".to_string()])])
+        );
+    }
+
+    // -- A custom endpoint behind an unqualified model name is still listed
+
+    #[tokio::test]
+    async fn client_lists_a_custom_endpoint_for_an_unqualified_model_name() {
+        // An OpenAI-compatible server (vLLM, say) with a model name genai doesn't recognise.
+        let endpoint = serve_model_list(&["Qwen/Qwen2.5-7B-Instruct"]).await;
+        let client = crate::TextToCypherClient::new("Qwen/Qwen2.5-7B-Instruct", "k", "falkor://127.0.0.1:6379")
+            .with_llm_endpoint(endpoint);
+        let all = client.list_all_models().await.unwrap();
+        assert_eq!(
+            all,
+            std::collections::HashMap::from([(AdapterKind::OpenAI, vec!["Qwen/Qwen2.5-7B-Instruct".to_string()])])
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_ollama_models_are_listed_with_the_ollama_protocol_only() {
+        let client = crate::TextToCypherClient::new("ollama::llama3", "k", "falkor://127.0.0.1:6379")
+            .with_llm_endpoint("http://127.0.0.1:1/");
+        let error = client.list_all_models().await.expect_err("nothing listens on port 1");
+        assert!(error.to_string().contains("Ollama"), "{error}");
+    }
+
+    /// Starts a server on localhost that answers both model-list protocols: Ollama's
+    /// `/api/tags` and the OpenAI-compatible `/models`, each with one model.
+    async fn serve_both_model_protocols() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = vec![0_u8; 4096];
+                    let read = socket.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]);
+                    let body = if request.contains("/api/tags") {
+                        serde_json::json!({"models": [{"name": "llama3:8b", "model": "llama3:8b"}]})
+                    } else {
+                        serde_json::json!({"object": "list", "data": [{"id": "llama3:8b", "object": "model"}]})
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{address}/")
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_speaking_both_protocols_is_listed_once() {
+        let endpoint = serve_both_model_protocols().await;
+        let client =
+            crate::TextToCypherClient::new("llama3", "k", "falkor://127.0.0.1:6379").with_llm_endpoint(endpoint);
+        let all = client.list_all_models().await.unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(
+            all.get(&AdapterKind::Ollama),
+            Some(&vec!["llama3:8b".to_string()]),
+            "{all:?}"
+        );
     }
 }
