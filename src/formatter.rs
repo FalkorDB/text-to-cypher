@@ -109,6 +109,15 @@ fn format_map_key(key: &str) -> String {
     }
 }
 
+/// Double-quotes a string value for the text format, escaping it with JSON rules.
+///
+/// Quotes, backslashes, line breaks and other control characters are escaped, so a value
+/// can't end its record line early, fake extra numbered rows, or leave quotes unbalanced.
+/// Non-ASCII text is kept as is.
+fn quote_string(value: &str) -> String {
+    serde_json::Value::from(value).to_string()
+}
+
 /// Converts days since 1970-01-01 to a (year, month, day) civil date.
 const fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
@@ -176,7 +185,7 @@ fn format_falkor_value(value: &FalkorValue) -> String {
         FalkorValue::Bool(b) => b.to_string(),
         FalkorValue::I64(i) => i.to_string(),
         FalkorValue::F64(f) => f.to_string(),
-        FalkorValue::String(s) => format!("\"{s}\""),
+        FalkorValue::String(s) => quote_string(s),
         FalkorValue::Node(node) => {
             let labels = if node.labels.is_empty() {
                 String::new()
@@ -737,5 +746,26 @@ mod tests {
             format_falkor_value(&FalkorValue::Date(falkordb::Date::new(-86_400))),
             "1969-12-31"
         );
+    }
+
+    #[test]
+    fn string_values_with_line_breaks_cannot_fake_extra_rows() {
+        let out =
+            format_query_records(&[vec![FalkorValue::String("a\n2. \"forged\"".into())], vec![FalkorValue::I64(1)]]);
+        assert_eq!(out, "1. \"a\\n2. \\\"forged\\\"\"\n2. 1");
+        assert_eq!(out.lines().count(), 2);
+    }
+
+    #[test]
+    fn string_values_escape_quotes_and_backslashes() {
+        assert_eq!(
+            format_falkor_value(&FalkorValue::String("say \"hi\"".into())),
+            r#""say \"hi\"""#
+        );
+        assert_eq!(
+            format_falkor_value(&FalkorValue::String(r"C:\dir".into())),
+            r#""C:\\dir""#
+        );
+        assert_eq!(format_falkor_value(&FalkorValue::String("Ünï ✓".into())), "\"Ünï ✓\"");
     }
 }
