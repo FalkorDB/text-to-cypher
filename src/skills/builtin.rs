@@ -121,8 +121,12 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
 
         // A fence opens when indented fewer than four columns, or deeper inside a list item, where
         // the indentation belongs to the item. Otherwise four columns make it indented code (or,
-        // after a paragraph, a continuation of the text).
-        if let Some((c, len, _)) = fence_marker.filter(|_| indent < 4 || in_list_item) {
+        // after a paragraph, a continuation of the text). A backtick opener's info string can't
+        // contain backticks: ```example``` on one line is inline code, not a fence.
+        let valid_opener = |&(c, len, _): &(char, usize, bool)| {
+            (indent < 4 || in_list_item) && (c != '`' || !trimmed[len..].contains('`'))
+        };
+        if let Some((c, len, _)) = fence_marker.filter(valid_opener) {
             let container_indent = if indent < 4 { 0 } else { indent };
             fence = Some((c, len, container_indent));
             paragraph_open = false;
@@ -340,6 +344,15 @@ mod tests {
         assert!(
             teaches_write_cypher("   ~~~\n    ~~~\nCREATE (n)\n~~~\n"),
             "top-level closers allow at most three spaces"
+        );
+        assert!(
+            !teaches_write_cypher("```example```\n\nNote: SET is forbidden.\n"),
+            "inline code, not a fence"
+        );
+        assert!(teaches_write_cypher("```cypher\nCREATE (n)\n```\n"));
+        assert!(
+            teaches_write_cypher("~~~ a`b\nCREATE (n)\n~~~\n"),
+            "tilde info strings may hold backticks"
         );
         assert!(!teaches_write_cypher(
             "   ~~~\nMATCH (n) RETURN n\n   ~~~\nNote: SET is not allowed.\n"
