@@ -177,10 +177,8 @@ pub async fn generate_cypher_query_with_context_and_usage(
         create_cypher_query_chat_request_with_skills(chat_request, schema, skill_catalog, udfs, use_tools);
 
     // Register the read_skill tool if supported
-    if use_tools {
-        if let Some(catalog) = skill_catalog {
-            genai_chat_request = genai_chat_request.append_tool(catalog.tool_definition());
-        }
+    if use_tools && let Some(catalog) = skill_catalog {
+        genai_chat_request = genai_chat_request.append_tool(catalog.tool_definition());
     }
 
     for _round in 0..skills::MAX_TOOL_ROUNDS {
