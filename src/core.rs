@@ -459,14 +459,23 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
     }
 
     let lower = trimmed.to_ascii_lowercase();
+    let regions = regions(trimmed);
+    // Keywords inside comments or strings never start the query.
     let candidates: Vec<(usize, &str)> = QUERY_START_KEYWORDS
         .iter()
         .flat_map(|keyword| find_words(&lower, keyword).map(move |index| (index, *keyword)))
+        .filter(|&(index, _)| regions[index] == Region::Code)
         .filter(|&(index, keyword)| keyword != "load" || is_load_csv(&lower[index..]))
         .collect();
     let looks_like_clause = |&(index, keyword): &(usize, &str)| {
         let written = &trimmed[index..index + keyword.len()];
-        let before = trimmed[..index].trim_end_matches([' ', '\t']);
+        // Comments before the keyword don't count as prose: `/* scan */ match (n) ...`.
+        let before: String = trimmed[..index]
+            .char_indices()
+            .filter(|&(i, _)| regions[i] == Region::Code)
+            .map(|(_, c)| c)
+            .collect();
+        let before = before.trim_end_matches([' ', '\t']);
         written.bytes().all(|byte| byte.is_ascii_uppercase()) || before.is_empty() || before.ends_with(['\n', ':'])
     };
 
@@ -1249,6 +1258,20 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("```Cypher\nMATCH (n) RETURN n\n```"),
             "MATCH (n) RETURN n"
+        );
+    }
+
+    // -- Keywords in comments don't start the query
+
+    #[test]
+    fn clean_generated_cypher_response_ignores_keywords_in_leading_comments() {
+        assert_eq!(
+            clean_generated_cypher_response("// RETURN is only a note\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("/* scan */ match (n) RETURN n"),
+            "match (n) RETURN n"
         );
     }
 }
