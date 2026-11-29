@@ -585,9 +585,9 @@ impl TextToCypherClient {
         adapter_kind: AdapterKind,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         let client = self.model_listing_client();
-        let endpoint = core::model_provider(&self.model).map_or(self.llm_endpoint.as_deref(), |provider| {
-            core::listing_endpoint_for(adapter_kind, self.llm_endpoint.as_deref(), provider)
-        });
+        // Without a known provider the custom endpoint isn't used: there is no provider to keep it to.
+        let endpoint = core::model_provider(&self.model)
+            .and_then(|provider| core::listing_endpoint_for(adapter_kind, self.llm_endpoint.as_deref(), provider));
         core::list_adapter_models_with_endpoint(adapter_kind, &client, endpoint).await
     }
 
@@ -639,7 +639,8 @@ impl TextToCypherClient {
             Some(provider) => {
                 core::list_all_models_with_provider_endpoint(&client, self.llm_endpoint.as_deref(), provider).await
             }
-            None => core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await,
+            // Without a known provider the custom endpoint isn't used: there is no provider to keep it to.
+            None => core::list_all_models_with_endpoint(&client, None).await,
         }
     }
 
@@ -651,7 +652,7 @@ impl TextToCypherClient {
     /// reaches Anthropic, Google, Groq or any other provider.
     fn model_listing_client(&self) -> genai::Client {
         core::model_provider(&self.model).map_or_else(
-            || core::create_genai_client_with_endpoint(None, self.llm_endpoint.as_deref()),
+            || core::create_genai_client_with_endpoint(None, None),
             |provider| {
                 core::create_genai_client_for_provider(Some(&self.api_key), self.llm_endpoint.as_deref(), provider)
             },
