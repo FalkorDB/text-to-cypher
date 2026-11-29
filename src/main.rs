@@ -187,19 +187,33 @@ static APP_CONFIG: OnceLock<AppConfig> = OnceLock::new();
 /// System prompt size above which the genai chat request log is summarized instead of pretty-printed.
 const CHAT_REQUEST_LOG_SUMMARY_THRESHOLD: usize = 4096;
 
+/// Reads an environment variable, treating a value that is empty or only whitespace as unset.
+///
+/// Deployments often set variables without a value (`docker run -e DEFAULT_KEY=`, compose
+/// `${DEFAULT_KEY}` with nothing behind it, `.env` templates). Taking "" as a real value
+/// would, for example, send an empty API key that overrides the provider's own variable.
+fn non_empty_env(name: &str) -> Option<String> {
+    non_empty(std::env::var(name).ok())
+}
+
+/// `value`, unless it is empty or only whitespace.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
 impl AppConfig {
     fn load() -> Self {
         // Load .env file if it exists, but don't fail if it doesn't
         let env_loaded = dotenvy::dotenv().is_ok();
         let falkordb_connection =
-            std::env::var("FALKORDB_CONNECTION").unwrap_or_else(|_| "falkor://127.0.0.1:6379".to_string());
-        let default_model = std::env::var("DEFAULT_MODEL").ok();
-        let default_key = std::env::var("DEFAULT_KEY").ok();
+            non_empty_env("FALKORDB_CONNECTION").unwrap_or_else(|| "falkor://127.0.0.1:6379".to_string());
+        let default_model = non_empty_env("DEFAULT_MODEL");
+        let default_key = non_empty_env("DEFAULT_KEY");
         let schema_cache = SchemaCache::new(100);
 
-        let rest_port = std::env::var("REST_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
+        let rest_port = non_empty_env("REST_PORT").and_then(|p| p.trim().parse().ok()).unwrap_or(8080);
 
-        let mcp_port = std::env::var("MCP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3001);
+        let mcp_port = non_empty_env("MCP_PORT").and_then(|p| p.trim().parse().ok()).unwrap_or(3001);
 
         // UDF context is opt-in (the server-side UDF feature is not yet in a stable FalkorDB
         // release). Enable with DISCOVER_UDFS=true. Discovered UDFs are cached per connection with a
@@ -216,7 +230,7 @@ impl AppConfig {
         // External skills are filtered to the read-only profile so the read-only contract holds for the
         // operator override too, not just the built-in set.
         let builtin = SkillCatalog::builtin();
-        let skill_catalog = match std::env::var("SKILLS_DIR").ok() {
+        let skill_catalog = match non_empty_env("SKILLS_DIR") {
             Some(dir) => {
                 let path = std::path::Path::new(&dir);
                 match SkillCatalog::from_directory(path) {
@@ -1929,7 +1943,7 @@ async fn get_import_folder(
     client: &falkordb::FalkorAsyncClient
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     // First check if IMPORT_FOLDER environment variable is defined
-    if let Ok(env_import_folder) = std::env::var("IMPORT_FOLDER") {
+    if let Some(env_import_folder) = non_empty_env("IMPORT_FOLDER") {
         tracing::info!("IMPORT_FOLDER found in environment variable");
         tracing::info!("Using IMPORT_FOLDER from environment: {}", env_import_folder);
         return Ok(env_import_folder);
@@ -2824,5 +2838,15 @@ mod tests {
         cache.invalidate_graph("g");
 
         assert!(cache.insert_if_current("falkor://a:6379", "other", generation, "o".to_string()));
+    }
+
+    // -- Empty environment variables count as unset (#10)
+
+    #[test]
+    fn empty_or_blank_values_count_as_unset() {
+        assert_eq!(non_empty(None), None);
+        assert_eq!(non_empty(Some(String::new())), None);
+        assert_eq!(non_empty(Some("   ".to_string())), None);
+        assert_eq!(non_empty(Some("sk-key".to_string())).as_deref(), Some("sk-key"));
     }
 }
