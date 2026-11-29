@@ -1001,6 +1001,30 @@ mod tests {
         assert_eq!(query, "MATCH (n) RETURN count(n)");
     }
 
+    /// Run with `cargo test -- --ignored path_results`. Uses `FALKORDB_TEST_URL`
+    /// (default `falkor://127.0.0.1:6379`).
+    #[tokio::test]
+    #[ignore = "Requires a running FalkorDB"]
+    async fn path_results_are_formatted_instead_of_unparseable() {
+        let connection = std::env::var("FALKORDB_TEST_URL").unwrap_or_else(|_| "falkor://127.0.0.1:6379".to_string());
+        let graph = "t2c_path_results_test";
+        execute_cypher_query(
+            "MATCH (n) DETACH DELETE n WITH count(*) AS _ CREATE (:Emp {n: 'boss'})-[:MANAGES]->(:Emp {n: 'dev'})",
+            graph,
+            &connection,
+            false,
+        )
+        .await
+        .expect("seed the test graph");
+
+        let result = execute_cypher_query("MATCH p = (:Emp)-[:MANAGES]->(:Emp) RETURN p", graph, &connection, true)
+            .await
+            .expect("path query");
+
+        assert!(!result.contains("unparseable"), "{result}");
+        assert_eq!(result, r#"(:Emp {n: "boss"})-[:MANAGES]-(:Emp {n: "dev"})"#);
+    }
+
     #[tokio::test]
     #[ignore = "Requires valid API key"]
     async fn test_list_adapter_models_openai() {
