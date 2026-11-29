@@ -198,10 +198,10 @@ pub fn supports_tool_calling(model: &str) -> bool {
     // First: handle single-colon prefixed models (e.g., "openai:gpt-4o")
     // This must come before from_model() because genai uses :: for namespaces
     // and from_model() would resolve "openai:gpt-4o" to Ollama (the fallback).
-    if let Some((prefix, _)) = model.split_once(':') {
-        if let Some(kind) = AdapterKind::from_lower_str(prefix) {
-            return is_tool_capable_adapter(kind);
-        }
+    if let Some((prefix, _)) = model.split_once(':')
+        && let Some(kind) = AdapterKind::from_lower_str(prefix)
+    {
+        return is_tool_capable_adapter(kind);
     }
 
     // Then: try genai's built-in resolution (handles unprefixed models)

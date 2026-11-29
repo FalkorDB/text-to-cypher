@@ -177,10 +177,8 @@ pub async fn generate_cypher_query_with_context_and_usage(
         create_cypher_query_chat_request_with_skills(chat_request, schema, skill_catalog, udfs, use_tools);
 
     // Register the read_skill tool if supported
-    if use_tools {
-        if let Some(catalog) = skill_catalog {
-            genai_chat_request = genai_chat_request.append_tool(catalog.tool_definition());
-        }
+    if use_tools && let Some(catalog) = skill_catalog {
+        genai_chat_request = genai_chat_request.append_tool(catalog.tool_definition());
     }
 
     for _round in 0..skills::MAX_TOOL_ROUNDS {
@@ -1001,6 +999,44 @@ mod tests {
     fn validate_generated_query_accepts_quoted_query() {
         let query = validate_generated_query("\"MATCH (n) RETURN count(n)\"").expect("quoted query should validate");
         assert_eq!(query, "MATCH (n) RETURN count(n)");
+    }
+
+    /// Run with `cargo test -- --ignored path_results`. Uses `FALKORDB_TEST_URL`
+    /// (default `falkor://127.0.0.1:6379`).
+    #[tokio::test]
+    #[ignore = "Requires a running FalkorDB"]
+    async fn path_results_are_formatted_instead_of_unparseable() {
+        let connection = std::env::var("FALKORDB_TEST_URL").unwrap_or_else(|_| "falkor://127.0.0.1:6379".to_string());
+        // A graph name of its own, so running the test never touches an existing graph.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let graph = format!("t2c_path_results_test_{}_{nanos}", std::process::id());
+        execute_cypher_query(
+            "CREATE (:Emp {n: 'boss'})-[:MANAGES]->(:Emp {n: 'dev'})",
+            &graph,
+            &connection,
+            false,
+        )
+        .await
+        .expect("seed the test graph");
+
+        let result = execute_cypher_query(
+            "MATCH p = (:Emp)-[:MANAGES]->(:Emp) RETURN p",
+            &graph,
+            &connection,
+            true,
+        )
+        .await;
+
+        let info: FalkorConnectionInfo = connection.as_str().try_into().expect("connection info");
+        let client = build_falkordb_async_client(info).await.expect("client");
+        client.select_graph(&graph).delete().await.expect("delete the test graph");
+
+        let result = result.expect("path query");
+        assert!(!result.contains("unparseable"), "{result}");
+        assert_eq!(result, r#"(:Emp {n: "boss"})-[:MANAGES]-(:Emp {n: "dev"})"#);
     }
 
     #[tokio::test]
