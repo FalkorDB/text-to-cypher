@@ -391,7 +391,18 @@ fn strip_top_level_commas(pairs: &str) -> String {
 fn extract_fenced_block(response: &str) -> Option<&str> {
     let start = response.find("```")?;
     let after_opening_fence = &response[start + 3..];
-    let content_start = after_opening_fence.find('\n').map_or(0, |newline| newline + 1);
+    // The rest of the opening line is a language tag (```cypher) only if it is a single word
+    // that isn't a Cypher keyword; otherwise the query starts right after the backticks.
+    let first_line_end = after_opening_fence.find('\n');
+    let first_line = after_opening_fence[..first_line_end.unwrap_or(after_opening_fence.len())].trim();
+    let is_language_tag = first_line
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'))
+        && !starts_with_cypher_keyword(first_line);
+    let content_start = match first_line_end {
+        Some(newline) if is_language_tag => newline + 1,
+        _ => 0,
+    };
     let content = &after_opening_fence[content_start..];
     let end = content.find("```").unwrap_or(content.len());
     Some(&content[..end])
@@ -1221,5 +1232,23 @@ mod tests {
         let query = "LOAD CSV WITH HEADERS FROM 'file://x.csv' AS row RETURN row.name";
         assert_eq!(clean_generated_cypher_response(query), query);
         assert_eq!(clean_generated_cypher_response(&format!("Here you go: {query}")), query);
+    }
+
+    // -- Code on the opening fence line is kept (#7)
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_code_on_the_fence_line() {
+        assert_eq!(
+            clean_generated_cypher_response("```MATCH (n:Person)\nRETURN n.name\n```"),
+            "MATCH (n:Person) RETURN n.name"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("```cypher MATCH (n) RETURN n\n```"),
+            "MATCH (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("```Cypher\nMATCH (n) RETURN n\n```"),
+            "MATCH (n) RETURN n"
+        );
     }
 }
