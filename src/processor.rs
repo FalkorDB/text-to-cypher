@@ -326,8 +326,12 @@ pub async fn process_text_to_cypher_with_context(
                     {
                         Ok((a, c)) => (Some(a), c),
                         Err(e) => {
-                            tracing::error!("Failed to generate answer: {}", e);
-                            (None, None)
+                            // Same as the path without self-healing: a missing answer is an error,
+                            // not a success with no answer.
+                            return TextToCypherResponse::error_with_usage(
+                                format!("Failed to generate answer: {e}"),
+                                Some(token_usage),
+                            );
                         }
                     };
 

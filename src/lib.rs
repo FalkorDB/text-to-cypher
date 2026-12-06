@@ -223,6 +223,16 @@ pub struct TextToCypherClient {
 }
 
 impl TextToCypherClient {
+    /// Whether `provider` is only genai's guess for the client's model: genai falls back to
+    /// Ollama for any name it doesn't recognise, while an explicit `ollama:` / `ollama::` prefix
+    /// really selects Ollama.
+    fn is_ollama_fallback(
+        &self,
+        provider: AdapterKind,
+    ) -> bool {
+        provider == AdapterKind::Ollama && !self.model.to_ascii_lowercase().starts_with("ollama:")
+    }
+
     /// Creates a new `TextToCypherClient`.
     ///
     /// The client includes the built-in, read-only `FalkorDB` Cypher skills by default, so generated
@@ -605,6 +615,10 @@ impl TextToCypherClient {
     /// key does not match them. Providers without a curated list (e.g. Ollama) are only
     /// returned when reachable.
     ///
+    /// With a custom endpoint ([`Self::with_llm_endpoint`]) only the provider of the client's
+    /// model is listed, with exactly the models that endpoint serves, and an error is returned
+    /// if the endpoint can't be listed.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -628,6 +642,28 @@ impl TextToCypherClient {
     pub async fn list_all_models(
         &self
     ) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        if self.llm_endpoint.as_deref().is_some_and(|endpoint| !endpoint.trim().is_empty()) {
+            // A custom endpoint is one server implementing the provider of this client's model;
+            // asking it once per provider would list its models under every provider.
+            if let Some(provider) = core::model_provider(&self.model).filter(|&p| !self.is_ollama_fallback(p)) {
+                let models = self.list_models(provider).await?;
+                return Ok(std::collections::HashMap::from([(provider, models)]));
+            }
+            // The model name doesn't say which protocol the server speaks (`Qwen/Qwen2.5-7B-Instruct`
+            // on vLLM, say): genai only guesses Ollama. Ask with Ollama's protocol first, which is
+            // what genai will chat with for this name, then with the OpenAI-compatible one, and
+            // list the endpoint once, under the first that answers.
+            let mut first_error = None;
+            for provider in [AdapterKind::Ollama, AdapterKind::OpenAI] {
+                match self.list_models(provider).await {
+                    Ok(models) => return Ok(std::collections::HashMap::from([(provider, models)])),
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            return Err(first_error.unwrap_or_else(|| "No protocol could list the custom endpoint".into()));
+        }
         let client = core::create_genai_client_with_endpoint(Some(&self.api_key), self.llm_endpoint.as_deref());
         core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await
     }
