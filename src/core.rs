@@ -590,6 +590,29 @@ pub fn create_genai_client_with_endpoint(
 /// Why building a `GenAI` client can panic: `genai` reports a failure to build its HTTP client.
 const GENAI_CLIENT_BUILD_FAILED: &str = "failed to build the GenAI HTTP client";
 
+/// Providers whose single-colon model names (`openai:gpt-4o-mini`) are rewritten to genai's
+/// `provider::model` form. Only cloud providers are listed: their names never start an
+/// Ollama model tag, while tags such as `mistral:7b` or `qwen2.5:7b` must stay as they are.
+const SINGLE_COLON_PROVIDERS: [&str; 8] =
+    ["openai", "anthropic", "gemini", "groq", "cohere", "deepseek", "xai", "ollama"];
+
+/// Accepts `provider:model` as well as genai's `provider::model`.
+///
+/// genai only treats `::` as a provider namespace; with one colon it falls back to Ollama, so
+/// `openai:gpt-4o-mini` was sent to a local Ollama server. Names that already use `::`, have
+/// no provider prefix, or are Ollama tags (`llama3:8b`) are returned unchanged.
+#[must_use]
+pub fn normalize_model_name(model: &str) -> String {
+    match model.split_once(':') {
+        Some((provider, name))
+            if !name.starts_with(':') && SINGLE_COLON_PROVIDERS.contains(&provider.to_ascii_lowercase().as_str()) =>
+        {
+            format!("{}::{name}", provider.to_ascii_lowercase())
+        }
+        _ => model.to_string(),
+    }
+}
+
 fn normalize_llm_endpoint(endpoint: &str) -> Option<String> {
     let endpoint = endpoint.trim();
     if endpoint.is_empty() {
@@ -1033,5 +1056,52 @@ mod tests {
         for (kind, models) in &all_models {
             assert!(!models.is_empty(), "{kind} should have models");
         }
+    }
+
+    // -- `provider:model` reaches its provider (#27)
+
+    #[test]
+    fn single_colon_provider_names_are_normalized() {
+        assert_eq!(normalize_model_name("openai:gpt-4o-mini"), "openai::gpt-4o-mini");
+        assert_eq!(
+            normalize_model_name("anthropic:claude-3-5-haiku-latest"),
+            "anthropic::claude-3-5-haiku-latest"
+        );
+        assert_eq!(
+            normalize_model_name("Gemini:gemini-2.0-flash"),
+            "gemini::gemini-2.0-flash"
+        );
+        assert_eq!(normalize_model_name("ollama:llama3:8b"), "ollama::llama3:8b");
+    }
+
+    #[test]
+    fn other_model_names_are_unchanged() {
+        for model in [
+            "openai::gpt-4o-mini",
+            "gpt-4o-mini",
+            "llama3:8b",
+            "mistral:7b",
+            "qwen2.5:7b",
+            "deepseek-r1:8b",
+        ] {
+            assert_eq!(normalize_model_name(model), model);
+        }
+    }
+
+    #[test]
+    fn normalized_single_colon_names_resolve_to_their_provider() {
+        assert_eq!(
+            AdapterKind::from_model("openai:gpt-4o-mini").unwrap(),
+            AdapterKind::Ollama,
+            "genai's own reading"
+        );
+        assert_eq!(
+            AdapterKind::from_model(&normalize_model_name("openai:gpt-4o-mini")).unwrap(),
+            AdapterKind::OpenAI
+        );
+        assert_eq!(
+            AdapterKind::from_model(&normalize_model_name("anthropic:claude-3-5-haiku-latest")).unwrap(),
+            AdapterKind::Anthropic
+        );
     }
 }

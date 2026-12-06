@@ -205,7 +205,11 @@ pub async fn process_text_to_cypher_with_context(
     udf_source: &UdfSource,
 ) -> TextToCypherResponse {
     // Apply defaults
-    let model = request.model.clone().or(default_model);
+    let model = request
+        .model
+        .clone()
+        .or(default_model)
+        .map(|model| crate::core::normalize_model_name(&model));
     let key = request.key.clone().or(default_key);
 
     // Track if user provided custom connection
