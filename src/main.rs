@@ -208,7 +208,7 @@ impl AppConfig {
         let discover_udfs = std::env::var("DISCOVER_UDFS")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
         let udf_cache = Cache::builder()
-            .time_to_live(std::time::Duration::from_secs(300))
+            .time_to_live(std::time::Duration::from_mins(5))
             .max_capacity(100)
             .build();
 
@@ -2350,10 +2350,8 @@ async fn execute_chat_with_skills(
     );
 
     // Register the read_skill tool if supported
-    if use_tools {
-        if let Some(catalog) = skill_catalog {
-            genai_request = genai_request.append_tool(catalog.tool_definition());
-        }
+    if use_tools && let Some(catalog) = skill_catalog {
+        genai_request = genai_request.append_tool(catalog.tool_definition());
     }
 
     for round in 0..skills::MAX_TOOL_ROUNDS {

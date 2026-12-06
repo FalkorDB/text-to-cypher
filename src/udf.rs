@@ -160,8 +160,10 @@ impl UdfCatalog {
         match entry {
             redis::Value::Map(pairs) => pairs.iter().filter_map(|(k, v)| redis_string(k).map(|k| (k, v))).collect(),
             redis::Value::Array(items) | redis::Value::Set(items) => items
-                .chunks_exact(2)
-                .filter_map(|pair| redis_string(&pair[0]).map(|k| (k, &pair[1])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter_map(|[key, value]| redis_string(key).map(|k| (k, value)))
                 .collect(),
             _ => Vec::new(),
         }
