@@ -866,11 +866,11 @@ mod tests {
             vec![FalkorValue::Edge(edge), FalkorValue::Unparseable("bad\r\nvalue".to_string())],
         ];
         let text = format_query_records(&records);
-        assert_eq!(text.lines().count(), 2, "{text}");
-        assert!(!text.contains('\u{2028}'), "{text}");
-        assert!(text.contains(r"(:`L\n3. forged` {`k\n2. forged`: 1})"), "{text}");
-        assert!(text.contains(r"-[:`R\u20284. forged`]-"), "{text}");
-        assert!(text.contains(r"<unparseable: bad\r\nvalue>"), "{text}");
+        assert_eq!(text.lines().count(), 2);
+        assert!(!text.contains('\u{2028}'));
+        assert!(text.contains(r"(:`L\n3. forged` {`k\n2. forged`: 1})"));
+        assert!(text.contains(r"-[:`R\u20284. forged`]-"));
+        assert!(text.contains(r"<unparseable: bad\r\nvalue>"));
         // Ordinary names stay bare; others are quoted like Cypher does.
         assert_eq!(format_name("Person"), "Person");
         assert_eq!(format_name("first name"), "`first name`");
