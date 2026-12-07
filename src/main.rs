@@ -793,6 +793,13 @@ const MAX_UPLOAD_FILE_BYTES: usize = 100 * 1024 * 1024;
 /// several times before it reaches `FalkorDB`, so it gets a much smaller limit than the CSV.
 const MAX_UPLOAD_QUERY_BYTES: usize = 1024 * 1024;
 
+/// How many `/graph_query_upload` requests are read at once. Each can buffer up to
+/// [`MAX_UPLOAD_FILE_BYTES`] + [`MAX_UPLOAD_QUERY_BYTES`], so this bounds the memory uploads can
+/// take together; further uploads wait for a slot before their body is read.
+const MAX_CONCURRENT_UPLOADS: usize = 2;
+
+static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_UPLOADS);
+
 /// Reads a multipart field as UTF-8 text, refusing it with 413 once it exceeds `max_bytes`.
 #[allow(clippy::future_not_send)]
 async fn read_text_field(
@@ -834,6 +841,11 @@ async fn graph_query_upload_endpoint(
     mut payload: Multipart,
 ) -> Result<impl Responder, actix_web::Error> {
     let graph_name = graph_name.into_inner();
+    // Held until the response is ready, so the buffered fields count against the limit.
+    let _slot = UPLOAD_SLOTS
+        .acquire()
+        .await
+        .map_err(|e| actix_web::error::ErrorServiceUnavailable(format!("Uploads are unavailable: {e}")))?;
 
     let mut csv_content: Option<String> = None;
     let mut cypher_query: Option<String> = None;
@@ -850,6 +862,12 @@ async fn graph_query_upload_endpoint(
 
         match field_name.as_deref() {
             Some(name @ ("file" | "cypher")) => {
+                let already_read = if name == "file" { csv_content.is_some() } else { cypher_query.is_some() };
+                if already_read {
+                    return Err(actix_web::error::ErrorBadRequest(format!(
+                        "Field '{name}' appears more than once in multipart data"
+                    )));
+                }
                 if name == "file" {
                     csv_content = Some(read_text_field(&mut field, name, MAX_UPLOAD_FILE_BYTES).await?);
                 } else {
