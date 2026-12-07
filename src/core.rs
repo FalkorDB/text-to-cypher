@@ -486,15 +486,19 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
         let before = &trimmed[..index];
         before.ends_with(char::is_whitespace) && before.trim_end().ends_with(':')
     };
-    let looks_like_clause = |&(index, keyword): &(usize, &str)| {
-        let written = &trimmed[index..index + keyword.len()];
-        let before = trimmed[..index].trim_end_matches([' ', '\t']);
-        written.bytes().all(|byte| byte.is_ascii_uppercase())
+    let written_like_cypher = |&(index, keyword): &(usize, &str)| {
+        trimmed[index..index + keyword.len()]
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase())
+            || followed_by_clause_syntax(keyword, &lower[index + keyword.len()..])
+    };
+    let looks_like_clause = |candidate: &(usize, &str)| {
+        let before = trimmed[..candidate.0].trim_end_matches([' ', '\t']);
+        written_like_cypher(candidate)
             || before.is_empty()
             || before.ends_with('\n')
             || before.ends_with("*/")
-            || introduced_by_colon(&(index, keyword))
-            || followed_by_clause_syntax(keyword, &lower[index + keyword.len()..])
+            || introduced_by_colon(candidate)
     };
     let earliest = |filter: &dyn Fn(&(usize, &str)) -> bool| {
         candidates
@@ -504,7 +508,10 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
             .min()
     };
 
-    earliest(&introduced_by_colon)
+    // "Query: MATCH (n) ..." beats "The requested operation: return every person": a keyword
+    // after a colon counts first when it is also written like Cypher.
+    earliest(&|candidate| introduced_by_colon(candidate) && written_like_cypher(candidate))
+        .or_else(|| earliest(&introduced_by_colon))
         .or_else(|| earliest(&looks_like_clause))
         .or_else(|| earliest(&|_| true))
         .map_or(trimmed, |index| &trimmed[index..])
@@ -1466,6 +1473,17 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("The RETURN clause is followed by the query: MATCH (n) RETURN n"),
             "MATCH (n) RETURN n"
+        );
+        // Among keywords after a colon, the one written like Cypher wins.
+        assert_eq!(
+            clean_generated_cypher_response(
+                "The requested operation: return every person. Query: MATCH (n:Person) RETURN n"
+            ),
+            "MATCH (n:Person) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Task: return every person. Query: match (n:Person) return n"),
+            "match (n:Person) return n"
         );
         // A label right after a colon is not an introduction: there is no space.
         assert_eq!(
