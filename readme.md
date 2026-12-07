@@ -139,6 +139,8 @@ cargo run --example list_client_models --no-default-features
 > Ollama), the result is exactly the models that endpoint serves, listed under the
 > provider of the client's model. The curated catalog is not mixed in, and an error is
 > returned if the endpoint can't be reached.
+> A model name without a `provider::` prefix is listed with Ollama's protocol, so for an
+> OpenAI-compatible server such as LM Studio or vLLM name the model `openai::<model>`.
 
 There is also a lower-level [`list_models` example](examples/list_models.rs) that calls
 the `core::list_adapter_models` / `core::list_all_models` functions directly:
