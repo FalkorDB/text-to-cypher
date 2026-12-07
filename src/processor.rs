@@ -480,6 +480,114 @@ mod tests {
     use crate::chat::{ChatMessage, ChatRole};
     use crate::udf::{UdfCatalog, UdfFunction, UdfLibrary};
 
+    /// An OpenAI-compatible endpoint that answers the chat requests in order: each entry is
+    /// the reply content, or `None` for an HTTP 500. Returns the endpoint URL.
+    async fn scripted_llm(replies: Vec<Option<&'static str>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // Read the whole request (headers, then content-length bytes of body).
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let (status, body) = reply.map_or_else(
+                    || ("500 Internal Server Error", r#"{"error":{"message":"boom"}}"#.to_string()),
+                    |content| {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                            })
+                            .to_string(),
+                        )
+                    },
+                );
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        endpoint
+    }
+
+    /// When self-healing fixes the query but the answer then fails, the response is an error,
+    /// not a success without an answer. Run with `cargo test -- --ignored fails_after_self_healing`.
+    /// Uses `FALKORDB_TEST_URL` (default `falkor://127.0.0.1:6379`).
+    #[tokio::test]
+    #[ignore = "Requires a running FalkorDB"]
+    async fn an_answer_that_fails_after_self_healing_is_an_error() {
+        let connection = std::env::var("FALKORDB_TEST_URL").unwrap_or_else(|_| "falkor://127.0.0.1:6379".to_string());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let graph = format!("t2c_self_heal_test_{}_{nanos}", std::process::id());
+        execute_cypher_query("CREATE (:Item {n: 1})", &graph, &connection, false)
+            .await
+            .expect("seed the test graph");
+
+        // 1. the generated query fails, 2. self-healing returns one that works, 3. the answer fails.
+        let endpoint = scripted_llm(vec![
+            Some("MATCH (i:Item) RETURN no_such_function(i)"),
+            Some("MATCH (i:Item) RETURN i.n"),
+            None,
+        ])
+        .await;
+        let request = TextToCypherRequest {
+            graph_name: graph.clone(),
+            chat_request: ChatRequest {
+                messages: vec![ChatMessage {
+                    role: ChatRole::User,
+                    content: "What is n?".to_string(),
+                }],
+            },
+            model: Some("openai::m".to_string()),
+            key: Some("k".to_string()),
+            falkordb_connection: Some(connection.clone()),
+            llm_endpoint: Some(endpoint),
+            cypher_only: false,
+        };
+        let response =
+            process_text_to_cypher_with_context(request, None, None, connection.clone(), None, &UdfSource::Off).await;
+
+        let info: falkordb::FalkorConnectionInfo = connection.as_str().try_into().expect("connection info");
+        let client = crate::formatter::build_falkordb_async_client(info).await.expect("client");
+        client.select_graph(&graph).delete().await.expect("delete the test graph");
+
+        assert_eq!(response.status, "error", "{response:?}");
+        let error = response.error.as_deref().unwrap_or_default();
+        assert!(error.contains("Failed to generate answer"), "{response:?}");
+        assert!(response.token_usage.is_some(), "the usage of the calls made is kept");
+    }
+
     #[tokio::test]
     async fn resolve_udfs_off_returns_empty() {
         let text = resolve_udfs(&UdfSource::Off, "falkor://127.0.0.1:6379", false, false).await;
