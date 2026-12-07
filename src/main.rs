@@ -189,18 +189,22 @@ static APP_CONFIG: OnceLock<AppConfig> = OnceLock::new();
 /// System prompt size above which the genai chat request log is summarized instead of pretty-printed.
 const CHAT_REQUEST_LOG_SUMMARY_THRESHOLD: usize = 4096;
 
-/// Reads an environment variable, treating a value that is empty or only whitespace as unset.
+/// Reads an environment variable, trimmed, treating a value that is empty or only whitespace
+/// as unset.
 ///
 /// Deployments often set variables without a value (`docker run -e DEFAULT_KEY=`, compose
 /// `${DEFAULT_KEY}` with nothing behind it, `.env` templates). Taking "" as a real value
 /// would, for example, send an empty API key that overrides the provider's own variable.
+///
+/// A variable exported empty still hides the same variable in `.env`: `dotenvy` never
+/// overrides a variable that is already set, so the setting stays unset.
 fn non_empty_env(name: &str) -> Option<String> {
     non_empty(std::env::var(name).ok())
 }
 
-/// `value`, unless it is empty or only whitespace.
+/// `value` without surrounding whitespace, unless nothing is left.
 fn non_empty(value: Option<String>) -> Option<String> {
-    value.filter(|v| !v.trim().is_empty())
+    value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 impl AppConfig {
@@ -2851,5 +2855,9 @@ mod tests {
         assert_eq!(non_empty(Some(String::new())), None);
         assert_eq!(non_empty(Some("   ".to_string())), None);
         assert_eq!(non_empty(Some("sk-key".to_string())).as_deref(), Some("sk-key"));
+        assert_eq!(
+            non_empty(Some(" openai:gpt-4o \n".to_string())).as_deref(),
+            Some("openai:gpt-4o")
+        );
     }
 }
