@@ -39,7 +39,7 @@ jobs:
     services:
       # For the tests that need a live database (`cargo test -- --ignored path_results`).
       falkordb:
-        image: falkordb/falkordb:v4.22.0
+        image: falkordb/falkordb:v4.22.6
         ports:
           - 6379:6379
         options: >-
