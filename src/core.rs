@@ -1035,9 +1035,11 @@ mod tests {
             "deepseek::deepseek-chat",
             "xai::grok-3",
         ] {
-            assert_eq!(
-                resolved_key(&client, model).await,
-                None,
+            // The provider may still resolve its own key from the environment (for example
+            // ANTHROPIC_API_KEY on a developer machine); only the OpenAI key must never appear.
+            assert_ne!(
+                resolved_key(&client, model).await.as_deref(),
+                Some("sk-openai"),
                 "the OpenAI key must not be sent for {model}"
             );
         }
