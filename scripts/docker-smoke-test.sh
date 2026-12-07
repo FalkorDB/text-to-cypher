@@ -56,25 +56,27 @@ until [ "$(curl -s --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code
 done
 echo "✅ REST API is up"
 
-# FalkorDB can come up a moment after the REST API; retry the first write.
-for ((i = 0; i < 30; i++)); do
+# FalkorDB can come up a moment after the REST API; retry the first write for up to a minute.
+write_deadline=$((SECONDS + 60))
+while true; do
     reply=$(graph_query "CREATE (:SmokePerson {name: 'Ann'})-[:KNOWS]->(:SmokePerson {name: 'Bob'})") ||
         reply='{"error":"write query request failed"}'
-    echo "$reply" | grep -q '"error"' || break
+    grep -q '"error"' <<<"$reply" || break
+    [ "$SECONDS" -lt "$write_deadline" ] || fail "write query failed: $reply"
     sleep 1
 done
-echo "$reply" | grep -q '"error"' && fail "write query failed: $reply"
 echo "✅ Write query ran"
 
 reply=$(graph_query "MATCH (p:SmokePerson) RETURN p.name ORDER BY p.name") || fail "read query request failed"
-echo "$reply" | grep -q '"Ann"' && echo "$reply" | grep -q '"Bob"' || fail "read query returned: $reply"
+{ grep -q '"Ann"' <<<"$reply" && grep -q '"Bob"' <<<"$reply"; } || fail "read query returned: $reply"
 echo "✅ Read query returned the data"
 
 schema=$("${CURL[@]}" "$BASE/get_schema/$GRAPH") || fail "/get_schema request failed"
-echo "$schema" | grep -q 'SmokePerson' || fail "schema is missing the SmokePerson label: $schema"
+grep -q 'SmokePerson' <<<"$schema" || fail "schema is missing the SmokePerson label: $schema"
 echo "✅ Schema discovered"
 
-"${CURL[@]}" "$BASE/list_graphs" | grep -q "$GRAPH" || fail "/list_graphs does not list $GRAPH"
+graphs=$("${CURL[@]}" "$BASE/list_graphs") || fail "/list_graphs request failed"
+grep -q "$GRAPH" <<<"$graphs" || fail "/list_graphs does not list $GRAPH: $graphs"
 echo "✅ Graph listed"
 
 # /load_csv reads files from FalkorDB's import folder, as Snowflake uses it.
@@ -83,13 +85,19 @@ docker exec "$NAME" sh -c 'printf "name\nCarol\n" > /var/lib/FalkorDB/import/smo
 body=$(jq -cn --arg g "$GRAPH" '{data: [[0, {graph_name: $g, csv_file: "smoke.csv",
     cypher_query: "LOAD CSV WITH HEADERS FROM '\''file://smoke.csv'\'' AS row CREATE (p:SmokePerson {name: row.name}) RETURN p.name"}]]}')
 reply=$("${CURL[@]}" -X POST "$BASE/load_csv" -H 'Content-Type: application/json' -d "$body") || fail "/load_csv request failed"
-echo "$reply" | grep -q '"Carol"' || fail "/load_csv returned: $reply"
+grep -q '"Carol"' <<<"$reply" || fail "/load_csv returned: $reply"
 echo "✅ /load_csv loaded a file from the import folder"
 
 [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" = "true" ] || fail "container stopped during the test"
-if docker logs "$NAME" 2>&1 | grep -q 'entered FATAL state'; then
-    fail "a supervised program entered the FATAL state"
+# A program that crashed during the test shows as an unexpected exit; one that kept crashing
+# also enters FATAL. The logs are read in full before searching them: piping them into
+# `grep -q` would let grep stop at the first match, fail `docker logs` with a broken pipe, and
+# with pipefail turn the match into a pass.
+logs=$(docker logs "$NAME" 2>&1)
+if crashes=$(grep -E 'entered FATAL state|exited: .*; not expected' <<<"$logs"); then
+    fail "a supervised program crashed:
+$crashes"
 fi
-echo "✅ Container still running, no FATAL programs"
+echo "✅ Container still running, no program crashed"
 
 echo "🎉 Smoke test passed for $IMAGE"
