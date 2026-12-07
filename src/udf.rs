@@ -182,10 +182,14 @@ impl UdfCatalog {
             return String::new();
         }
 
+        // Only the functions that are listed count: a skipped function's signature must not
+        // drop the note for the ones that are shown without one.
         let has_signatures = self
             .libraries
             .iter()
+            .filter(|library| callable_name(&library.name).is_some())
             .flat_map(|library| &library.functions)
+            .filter(|function| callable_name(&function.name).is_some())
             .any(|function| function.signature_hint.is_some());
 
         let mut lines = vec![
@@ -704,6 +708,30 @@ mod tests {
         assert!(catalog("bad\nlib", "f").is_empty());
         assert!(!catalog("lib", "f").is_empty());
     }
+    // -- The signature note follows the functions that are listed
+
+    #[test]
+    fn signature_note_ignores_functions_that_are_left_out() {
+        let rendered = UdfCatalog::from_libraries(vec![UdfLibrary {
+            name: "lib".to_string(),
+            functions: vec![
+                UdfFunction {
+                    name: "ok".to_string(),
+                    signature_hint: None,
+                    description: None,
+                },
+                UdfFunction {
+                    name: "bad\nname".to_string(),
+                    signature_hint: Some("(x)".to_string()),
+                    description: None,
+                },
+            ],
+        }])
+        .render();
+        assert!(rendered.contains("- lib.ok"), "{rendered}");
+        assert!(rendered.contains("Signatures are not provided"), "{rendered}");
+    }
+
     // -- Names that would read as a code fence
 
     #[test]
