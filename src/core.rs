@@ -456,12 +456,17 @@ const QUERY_START_KEYWORDS: [&str; 9] = [
 ///
 /// Clause keywords are also ordinary English words ("return every person", "with a
 /// filter"), so the start is chosen in this order:
-/// 1. a keyword introduced by a colon and whitespace (`... the query: MATCH`), which is how
-///    models present a query, even when a keyword appears earlier in the prose (`The RETURN
+/// 1. the earliest keyword that is clearly a clause: followed by clause syntax (`match (`),
+///    or written in upper case and either starting a line or introduced by a colon
+///    (`... the query: MATCH`), even when a keyword appears earlier in the prose (`The RETURN
 ///    clause is used in the query: MATCH ...`);
-/// 2. otherwise the earliest keyword that looks like a clause: written in upper case,
-///    starting a line, following a comment, or followed by clause syntax (`match (`);
-/// 3. otherwise the earliest keyword, as before.
+/// 2. otherwise the earliest keyword that looks like a clause: written in upper case, or
+///    starting a line (also right after a comment);
+/// 3. otherwise the earliest keyword introduced by a colon (`here it is: return 1`);
+/// 4. otherwise the earliest keyword, as before.
+///
+/// So a colon later in the reply (an `Explanation:` line after the query, or a colon inside
+/// a string) doesn't move the start past the query.
 ///
 /// Keywords inside `//` and `/* */` comments in the prose are never the start.
 fn trim_to_first_cypher_keyword(query: &str) -> &str {
