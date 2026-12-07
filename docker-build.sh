@@ -103,7 +103,12 @@ fi
 # Resolve "latest" to the newest release tag, so the image is tagged with its real version and
 # Docker's build cache (keyed by VERSION) picks up new releases.
 if [ "$VERSION" = "latest" ]; then
-    LATEST_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/FalkorDB/text-to-cypher/releases/latest) || {
+    if ! command -v curl >/dev/null 2>&1; then
+        echo -e "${RED}curl is needed to find the latest release; install it or pass --version <tag>.${NC}"
+        exit 1
+    fi
+    LATEST_URL=$(curl -fsSLI --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30 \
+        -o /dev/null -w '%{url_effective}' https://github.com/FalkorDB/text-to-cypher/releases/latest) || {
         echo -e "${RED}Could not resolve the latest release; pass --version <tag>.${NC}"
         exit 1
     }
