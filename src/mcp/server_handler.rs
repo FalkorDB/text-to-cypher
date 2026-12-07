@@ -503,10 +503,17 @@ fn graph_name_from_resource_uri(uri: &str) -> Option<String> {
 
 /// The REST `/get_schema/{graph_name}` URL, with the graph name encoded as one path segment
 /// so `?`, `#` and `/` in it can't turn into a query string, a fragment or another path.
+///
+/// Graphs named `.` or `..` can't be addressed this way: URLs treat those segments (even
+/// percent-encoded) as "this folder" and "parent folder", so they are refused with an error
+/// instead of silently asking for a different URL.
 fn get_schema_url(
     rest_base_url: &str,
     graph_name: &str,
 ) -> Result<reqwest::Url, Box<dyn std::error::Error + Send + Sync>> {
+    if matches!(graph_name, "." | "..") {
+        return Err(format!("The schema of a graph named '{graph_name}' can't be read through a URL").into());
+    }
     let mut url = reqwest::Url::parse(rest_base_url).map_err(|e| format!("Invalid REST base URL: {e}"))?;
     url.path_segments_mut()
         .map_err(|()| format!("Invalid REST base URL: {rest_base_url}"))?
@@ -674,6 +681,19 @@ mod tests {
         assert_eq!(
             get_schema_url("http://127.0.0.1:8080/", "g").unwrap().to_string(),
             "http://127.0.0.1:8080/get_schema/g"
+        );
+    }
+
+    #[test]
+    fn get_schema_url_refuses_dot_segments() {
+        for name in [".", ".."] {
+            let error = get_schema_url("http://127.0.0.1:8080", name).unwrap_err().to_string();
+            assert!(error.contains(&format!("'{name}'")), "{error}");
+        }
+        // Dots inside a longer name are ordinary characters.
+        assert_eq!(
+            get_schema_url("http://127.0.0.1:8080", "...").unwrap().to_string(),
+            "http://127.0.0.1:8080/get_schema/..."
         );
     }
 }
