@@ -492,14 +492,11 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
             .all(|byte| byte.is_ascii_uppercase())
             || followed_by_clause_syntax(keyword, &lower[index + keyword.len()..])
     };
-    let looks_like_clause = |candidate: &(usize, &str)| {
-        let before = trimmed[..candidate.0].trim_end_matches([' ', '\t']);
-        written_like_cypher(candidate)
-            || before.is_empty()
-            || before.ends_with('\n')
-            || before.ends_with("*/")
-            || introduced_by_colon(candidate)
+    let at_line_start = |&(index, _): &(usize, &str)| {
+        let before = trimmed[..index].trim_end_matches([' ', '\t']);
+        before.is_empty() || before.ends_with('\n') || before.ends_with("*/")
     };
+    let looks_like_clause = |candidate: &(usize, &str)| written_like_cypher(candidate) || at_line_start(candidate);
     let earliest = |filter: &dyn Fn(&(usize, &str)) -> bool| {
         candidates
             .iter()
@@ -508,11 +505,19 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
             .min()
     };
 
-    // "Query: MATCH (n) ..." beats "The requested operation: return every person": a keyword
-    // after a colon counts first when it is also written like Cypher.
-    earliest(&|candidate| introduced_by_colon(candidate) && written_like_cypher(candidate))
-        .or_else(|| earliest(&introduced_by_colon))
+    // The earliest keyword that clearly starts a clause wins: one followed by clause syntax
+    // (`MATCH (`), one written like Cypher at the start of a line, or one written like Cypher
+    // right after a colon ("Query: MATCH ..."). Keywords that only look like a clause in
+    // English come after, so neither an "Explanation: MATCH finds ..." after the query nor a
+    // "Tip: Match ..." inside a string can take the place of a query that starts earlier.
+    let clearly_a_clause = |candidate: &(usize, &str)| {
+        let (index, keyword) = *candidate;
+        followed_by_clause_syntax(keyword, &lower[index + keyword.len()..])
+            || (written_like_cypher(candidate) && (at_line_start(candidate) || introduced_by_colon(candidate)))
+    };
+    earliest(&clearly_a_clause)
         .or_else(|| earliest(&looks_like_clause))
+        .or_else(|| earliest(&introduced_by_colon))
         .or_else(|| earliest(&|_| true))
         .map_or(trimmed, |index| &trimmed[index..])
 }
@@ -1489,6 +1494,44 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("Sure MATCH (n:Create) RETURN n"),
             "MATCH (n:Create) RETURN n"
+        );
+    }
+
+    #[test]
+    fn a_keyword_after_a_colon_later_in_the_reply_does_not_replace_the_query() {
+        // An explanation written after the query.
+        for note in [
+            "Explanation: MATCH finds every Person node.",
+            "Note: Return values are unordered.",
+            "Note: With large graphs add a LIMIT.",
+        ] {
+            assert_eq!(
+                clean_generated_cypher_response(&format!(
+                    "Sure! Here is the query.\nMATCH (p:Person) RETURN p.name\n{note}"
+                )),
+                "MATCH (p:Person) RETURN p.name",
+                "{note}"
+            );
+        }
+        assert_eq!(
+            clean_generated_cypher_response(
+                "Sure! MATCH (p:Person) RETURN p.name. Explanation: MATCH finds every node."
+            ),
+            "MATCH (p:Person) RETURN p.name."
+        );
+        // A colon inside a string.
+        for query in [
+            "MATCH (n:Post) WHERE n.title = 'Tip: Match cuts' RETURN n",
+            "MATCH (n) WHERE n.d CONTAINS 'to: return' RETURN n",
+            "MATCH (n) WHERE n.d CONTAINS 'Status: match (x)' RETURN n",
+        ] {
+            assert_eq!(clean_generated_cypher_response(&format!("Sure! {query}")), query);
+            assert_eq!(clean_generated_cypher_response(&format!("Here you go\n{query}")), query);
+        }
+        // A query after a colon still wins over prose, when nothing before it looks like one.
+        assert_eq!(
+            clean_generated_cypher_response("Here is the query: return 1"),
+            "return 1"
         );
     }
 
