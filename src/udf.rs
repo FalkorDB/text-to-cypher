@@ -217,21 +217,20 @@ impl UdfCatalog {
 
         for library in libraries {
             let Some(library_name) = callable_name(&library.name) else {
-                tracing::warn!(
+                warn_skipped_once(&format!(
                     "Skipping UDF library {:?}: its name can't be written in a query",
                     library.name
-                );
+                ));
                 continue;
             };
             let mut functions: Vec<&UdfFunction> = library.functions.iter().collect();
             functions.sort_by(|a, b| a.name.cmp(&b.name));
             for function in functions {
                 let Some(function_name) = callable_name(&function.name) else {
-                    tracing::warn!(
+                    warn_skipped_once(&format!(
                         "Skipping UDF {:?}.{:?}: its name can't be written in a query",
-                        library.name,
-                        function.name
-                    );
+                        library.name, function.name
+                    ));
                     continue;
                 };
                 let mut line = format!("- {library_name}.{function_name}");
@@ -283,32 +282,40 @@ impl UdfCatalog {
 /// `FalkorDB` accepts names that are not plain identifiers (`lib-x`, `my lib`, `Ünï`); those must
 /// be backtick-quoted to be called, so they are listed that way, otherwise the model writes
 /// `lib-x.f()`, which parses as `lib - x.f()`. Dotted names made of plain identifiers
-/// (`a.b`) are called unquoted and stay as they are. Names that are empty or contain control
-/// characters (a newline, say) can't be shown on one prompt line and still match, so they are
-/// skipped rather than listed under a different name. So are names that start or end with a
-/// backtick or hold two in a row, which would be quoted with three or more backticks in a row,
-/// like a Markdown fence.
+/// (`a.b`) are called unquoted and stay as they are, unless a part is a word that `FalkorDB`
+/// reads as an expression keyword (`all.f()`, `null.f()` don't parse); quoting always works.
+/// Names that are empty or contain control characters (a newline, say) can't be shown on one
+/// prompt line and still match, and `FalkorDB` has no way to write a backtick inside a quoted
+/// name, so all of these are skipped rather than listed under a name that can't be called.
 fn callable_name(name: &str) -> Option<String> {
-    // A name starting or ending with a backtick, or holding two in a row, would be written with
-    // three or more backticks in a row (```lib`, `we````ird`), which reads as a Markdown code
-    // fence where the model's reply is parsed. A single backtick inside a name is fine.
-    if name.is_empty()
-        || name.chars().any(char::is_control)
-        || name.starts_with('`')
-        || name.ends_with('`')
-        || name.contains("``")
-    {
+    // Checked against FalkorDB: as a library name each of these fails unquoted and works quoted.
+    const KEYWORDS: &[&str] = &[
+        "all", "any", "case", "distinct", "false", "none", "not", "null", "single", "true",
+    ];
+    if name.is_empty() || name.chars().any(char::is_control) || name.contains('`') {
         return None;
     }
     let is_plain_identifier = |part: &str| {
         let mut chars = part.chars();
         chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !KEYWORDS.contains(&part.to_ascii_lowercase().as_str())
     };
     if name.split('.').all(is_plain_identifier) {
         Some(name.to_string())
     } else {
-        Some(format!("`{}`", name.replace('`', "``")))
+        Some(format!("`{name}`"))
+    }
+}
+
+/// Logs that a UDF is left out of the prompt, once per name: the prompt is built for every
+/// request, and the same skipped name would otherwise be logged each time.
+fn warn_skipped_once(description: &str) {
+    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let first_time = WARNED.lock().map_or(true, |mut warned| warned.insert(description.to_string()));
+    if first_time {
+        tracing::warn!("{description}");
     }
 }
 
@@ -665,7 +672,9 @@ mod tests {
         assert!(render_one("my lib", "f").contains("\n- `my lib`.f"));
         assert!(render_one("fnl", "my fn").contains("\n- fnl.`my fn`"));
         assert!(render_one("Ünï", "f").contains("\n- `Ünï`.f"));
-        assert!(render_one("we`ird", "f").contains("\n- `we``ird`.f"));
+        assert!(render_one("all", "f").contains("\n- `all`.f"));
+        assert!(render_one("NULL", "f").contains("\n- `NULL`.f"));
+        assert!(render_one("a.case", "f").contains("\n- `a.case`.f"));
     }
 
     #[test]
@@ -732,20 +741,13 @@ mod tests {
         assert!(rendered.contains("Signatures are not provided"), "{rendered}");
     }
 
-    // -- Names that would read as a code fence
+    // -- Names with a backtick can't be called
 
     #[test]
-    fn names_that_would_read_as_a_code_fence_are_left_out() {
-        assert_eq!(render_one("`lib", "f"), "");
-        assert_eq!(render_one("lib", "f`"), "");
-        assert!(
-            render_one("we`ird", "f").contains("\n- `we``ird`.f"),
-            "a backtick inside a name is still quoted"
-        );
-        assert_eq!(
-            render_one("we``ird", "f"),
-            "",
-            "two backticks in a row would be quoted as four"
-        );
+    fn names_with_a_backtick_are_left_out() {
+        // FalkorDB has no escape for a backtick inside a quoted name, so these can't be called.
+        for (library, function) in [("`lib", "f"), ("lib", "f`"), ("we`ird", "f"), ("we``ird", "f"), ("lib", "a`b")] {
+            assert_eq!(render_one(library, function), "", "{library}.{function}");
+        }
     }
 }
