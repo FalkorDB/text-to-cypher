@@ -650,19 +650,18 @@ impl TextToCypherClient {
                 return Ok(std::collections::HashMap::from([(provider, models)]));
             }
             // The model name doesn't say which protocol the server speaks (`Qwen/Qwen2.5-7B-Instruct`
-            // on vLLM, say): genai only guesses Ollama. Ask with Ollama's protocol first, which is
-            // what genai will chat with for this name, then with the OpenAI-compatible one, and
-            // list the endpoint once, under the first that answers.
-            let mut first_error = None;
-            for provider in [AdapterKind::Ollama, AdapterKind::OpenAI] {
-                match self.list_models(provider).await {
-                    Ok(models) => return Ok(std::collections::HashMap::from([(provider, models)])),
-                    Err(e) => {
-                        first_error.get_or_insert(e);
-                    }
-                }
-            }
-            return Err(first_error.unwrap_or_else(|| "No protocol could list the custom endpoint".into()));
+            // on vLLM, say), and genai chats with such a name over Ollama's protocol. List with that
+            // same protocol, so a listed model is one this client can use: an OpenAI-compatible-only
+            // server would answer an OpenAI listing but fail every chat request.
+            return match self.list_models(AdapterKind::Ollama).await {
+                Ok(models) => Ok(std::collections::HashMap::from([(AdapterKind::Ollama, models)])),
+                Err(e) => Err(format!(
+                    "{e}. The model name '{}' has no provider prefix, so it is used with Ollama's protocol; \
+                     for an OpenAI-compatible server, name it 'openai::{}'",
+                    self.model, self.model
+                )
+                .into()),
+            };
         }
         let client = core::create_genai_client_with_endpoint(Some(&self.api_key), self.llm_endpoint.as_deref());
         core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await

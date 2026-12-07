@@ -1168,10 +1168,23 @@ mod tests {
     // -- A custom endpoint behind an unqualified model name is still listed
 
     #[tokio::test]
-    async fn client_lists_a_custom_endpoint_for_an_unqualified_model_name() {
-        // An OpenAI-compatible server (vLLM, say) with a model name genai doesn't recognise.
+    async fn unqualified_model_on_an_openai_only_endpoint_is_an_error_with_a_hint() {
+        // An OpenAI-compatible-only server (vLLM, say) with a model name genai doesn't recognise:
+        // genai would chat with it over Ollama's protocol, so it must not be listed under OpenAI.
         let endpoint = serve_model_list(&["Qwen/Qwen2.5-7B-Instruct"]).await;
         let client = crate::TextToCypherClient::new("Qwen/Qwen2.5-7B-Instruct", "k", "falkor://127.0.0.1:6379")
+            .with_llm_endpoint(endpoint);
+        let error = client.list_all_models().await.expect_err("only an OpenAI listing would answer");
+        assert!(
+            error.to_string().contains("openai::Qwen/Qwen2.5-7B-Instruct"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qualified_model_on_an_openai_only_endpoint_is_listed_under_openai() {
+        let endpoint = serve_model_list(&["Qwen/Qwen2.5-7B-Instruct"]).await;
+        let client = crate::TextToCypherClient::new("openai::Qwen/Qwen2.5-7B-Instruct", "k", "falkor://127.0.0.1:6379")
             .with_llm_endpoint(endpoint);
         let all = client.list_all_models().await.unwrap();
         assert_eq!(
