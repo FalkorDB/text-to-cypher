@@ -96,17 +96,40 @@ pub fn format_query_records(records: &[Vec<FalkorValue>]) -> String {
     }
 }
 
-/// Formats a map key the way Cypher writes it: bare when it is a valid identifier,
-/// otherwise wrapped in backticks (with any backtick inside doubled).
-fn format_map_key(key: &str) -> String {
-    let mut chars = key.chars();
+/// Formats a label, relationship type or map key the way Cypher writes it: bare when it is a
+/// valid identifier, otherwise wrapped in backticks (with any backtick inside doubled).
+///
+/// Line breaks and other control characters are escaped as in strings, so a name taken from
+/// the graph can't end its record line early or fake extra numbered rows.
+fn format_name(name: &str) -> String {
+    let mut chars = name.chars();
     let is_identifier =
         chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(|c| c.is_alphanumeric() || c == '_');
     if is_identifier {
-        key.to_string()
+        name.to_string()
     } else {
-        format!("`{}`", key.replace('`', "``"))
+        format!("`{}`", escape_line_breaks(&name.replace('`', "``")))
     }
+}
+
+/// Escapes line breaks and other control characters (`\n`, `\r`, `\t`, `\u0085`, ...) so the
+/// text stays on one line. Everything else is kept as is.
+fn escape_line_breaks(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            // Control characters include U+0085 (next line); U+2028 and U+2029 are the Unicode
+            // line and paragraph separators.
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                write!(escaped, "\\u{:04x}", u32::from(c)).unwrap();
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// Double-quotes a string value for the text format, escaping it with JSON rules.
@@ -197,7 +220,8 @@ fn format_falkor_value(value: &FalkorValue) -> String {
             let labels = if node.labels.is_empty() {
                 String::new()
             } else {
-                format!(":{}", node.labels.join(":"))
+                let labels: Vec<String> = node.labels.iter().map(|label| format_name(label)).collect();
+                format!(":{}", labels.join(":"))
             };
 
             let props = if node.properties.is_empty() {
@@ -206,7 +230,7 @@ fn format_falkor_value(value: &FalkorValue) -> String {
                 let prop_strings: Vec<String> = node
                     .properties
                     .iter()
-                    .map(|(k, v)| format!("{}: {}", format_map_key(k), format_falkor_value(v)))
+                    .map(|(k, v)| format!("{}: {}", format_name(k), format_falkor_value(v)))
                     .collect();
                 format!(" {{{}}}", prop_strings.join(", "))
             };
@@ -220,12 +244,12 @@ fn format_falkor_value(value: &FalkorValue) -> String {
                 let prop_strings: Vec<String> = edge
                     .properties
                     .iter()
-                    .map(|(k, v)| format!("{}: {}", format_map_key(k), format_falkor_value(v)))
+                    .map(|(k, v)| format!("{}: {}", format_name(k), format_falkor_value(v)))
                     .collect();
                 format!(" {{{}}}", prop_strings.join(", "))
             };
 
-            format!("-[:{}{props}]-", edge.relationship_type)
+            format!("-[:{}{props}]-", format_name(&edge.relationship_type))
         }
         FalkorValue::Path(path) => {
             let mut path_str = String::new();
@@ -257,7 +281,7 @@ fn format_falkor_value(value: &FalkorValue) -> String {
         FalkorValue::Map(map) => {
             let mut entries: Vec<String> = map
                 .iter()
-                .map(|(k, v)| format!("{}: {}", format_map_key(k), format_falkor_value(v)))
+                .map(|(k, v)| format!("{}: {}", format_name(k), format_falkor_value(v)))
                 .collect();
             entries.sort();
             format!("{{{}}}", entries.join(", "))
@@ -274,23 +298,9 @@ fn format_falkor_value(value: &FalkorValue) -> String {
         FalkorValue::Date(v) => format_epoch_seconds(v.seconds().get(), false),
         FalkorValue::Time(v) => format_time_of_day(v.seconds().get()),
         FalkorValue::Duration(v) => format_duration(v.seconds().get()),
-        FalkorValue::Unparseable(s) => format!("<unparseable: {s}>"),
-        _ => {
-            // For any other types, use the debug representation
-            // but clean it up for better readability
-            let debug_str = format!("{value:?}");
-
-            // If it's a string-like value, try to extract just the content
-            if debug_str.starts_with("SimpleString(") && debug_str.ends_with(')') {
-                let content = &debug_str[13..debug_str.len() - 1];
-                format!("\"{}\"", content.trim_matches('"'))
-            } else if debug_str.starts_with("BulkString(") && debug_str.ends_with(')') {
-                let content = &debug_str[11..debug_str.len() - 1];
-                format!("\"{}\"", content.trim_matches('"'))
-            } else {
-                debug_str
-            }
-        }
+        FalkorValue::Unparseable(s) => format!("<unparseable: {}>", escape_line_breaks(s)),
+        // Types added to the client later: their debug form, kept on one line.
+        _ => escape_line_breaks(&format!("{value:?}")),
     }
 }
 
@@ -835,5 +845,35 @@ mod tests {
             path(vec![emp(1, "boss"), emp(1, "boss")], vec![manages(1, 1)]),
             r#"(:Emp {n: "boss"})-[:MANAGES]-(:Emp {n: "boss"})"#
         );
+    }
+
+    #[test]
+    fn names_from_the_graph_cannot_add_result_lines() {
+        let node = Node {
+            entity_id: 1,
+            labels: vec!["L\n3. forged".to_string()],
+            properties: HashMap::from([("k\n2. forged".to_string(), FalkorValue::I64(1))]),
+        };
+        let edge = Edge {
+            entity_id: 2,
+            relationship_type: "R\u{2028}4. forged".to_string(),
+            src_node_id: 1,
+            dst_node_id: 1,
+            properties: HashMap::new(),
+        };
+        let records = vec![
+            vec![FalkorValue::Node(node)],
+            vec![FalkorValue::Edge(edge), FalkorValue::Unparseable("bad\r\nvalue".to_string())],
+        ];
+        let text = format_query_records(&records);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!text.contains('\u{2028}'), "{text}");
+        assert!(text.contains(r"(:`L\n3. forged` {`k\n2. forged`: 1})"), "{text}");
+        assert!(text.contains(r"-[:`R\u20284. forged`]-"), "{text}");
+        assert!(text.contains(r"<unparseable: bad\r\nvalue>"), "{text}");
+        // Ordinary names stay bare; others are quoted like Cypher does.
+        assert_eq!(format_name("Person"), "Person");
+        assert_eq!(format_name("first name"), "`first name`");
+        assert_eq!(format_name("a`b"), "`a``b`");
     }
 }
