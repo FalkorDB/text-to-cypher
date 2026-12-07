@@ -171,6 +171,8 @@ pub async fn generate_cypher_query_with_context_and_usage(
     udfs: &str,
     token_usage: &mut TokenUsage,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
+    // Library callers may pass `provider:model`; genai only reads `provider::model`.
+    let model = &normalize_model_name(model);
     let use_tools = skill_catalog.is_some_and(|c| !c.is_empty()) && skills::supports_tool_calling(model);
 
     let mut genai_chat_request =
@@ -512,6 +514,7 @@ pub async fn generate_final_answer_with_confidence(
     model: &str,
     token_usage: &mut TokenUsage,
 ) -> Result<(String, Option<u8>), Box<dyn Error + Send + Sync>> {
+    let model = &normalize_model_name(model);
     let genai_chat_request = create_answer_chat_request(chat_request, cypher_query, cypher_result);
 
     let chat_response = client
@@ -571,27 +574,6 @@ pub fn create_genai_client_for_provider(
     key_provider: AdapterKind,
 ) -> GenAiClient {
     build_genai_client(api_key, llm_endpoint, Some(key_provider))
-}
-
-/// Providers recognised before a single colon (`openai:gpt-4o-mini`). genai itself only
-/// reads `provider::model` and treats a single colon as an Ollama tag (`llama3:8b`), so only
-/// cloud provider names that never start an Ollama tag are listed here, plus `ollama`.
-const SINGLE_COLON_PROVIDERS: [&str; 8] =
-    ["openai", "anthropic", "gemini", "groq", "cohere", "deepseek", "xai", "ollama"];
-
-/// The provider a model name belongs to: `provider::model`, `provider:model` for the providers
-/// in [`SINGLE_COLON_PROVIDERS`], or genai's name-based detection (`gpt-4o` → `OpenAI`).
-#[must_use]
-pub fn model_provider(model: &str) -> Option<AdapterKind> {
-    if !model.contains("::") {
-        if let Some((prefix, _)) = model.split_once(':') {
-            let prefix = prefix.to_ascii_lowercase();
-            if SINGLE_COLON_PROVIDERS.contains(&prefix.as_str()) {
-                return AdapterKind::from_lower_str(&prefix);
-            }
-        }
-    }
-    AdapterKind::from_model(model).ok()
 }
 
 /// The endpoint override to use when listing `adapter`'s models: the custom endpoint only for
@@ -679,6 +661,30 @@ fn build_genai_client(
 /// Why building a `GenAI` client can panic: `genai` reports a failure to build its HTTP client.
 const GENAI_CLIENT_BUILD_FAILED: &str = "failed to build the GenAI HTTP client";
 
+/// Providers whose single-colon model names (`openai:gpt-4o-mini`) are rewritten to genai's
+/// `provider::model` form: the cloud providers, whose names never start an Ollama model tag,
+/// plus `ollama:` itself as an explicit namespace. Other names before a single colon are
+/// Ollama tags, such as `mistral:7b` or `qwen2.5:7b`, and stay as they are.
+const SINGLE_COLON_PROVIDERS: [&str; 8] =
+    ["openai", "anthropic", "gemini", "groq", "cohere", "deepseek", "xai", "ollama"];
+
+/// Accepts `provider:model` as well as genai's `provider::model`.
+///
+/// genai only treats `::` as a provider namespace; with one colon it falls back to Ollama, so
+/// `openai:gpt-4o-mini` was sent to a local Ollama server. Names that already use `::`, have
+/// no provider prefix, or are Ollama tags (`llama3:8b`) are returned unchanged.
+#[must_use]
+pub fn normalize_model_name(model: &str) -> String {
+    match model.split_once(':') {
+        Some((provider, name))
+            if !name.starts_with(':') && SINGLE_COLON_PROVIDERS.contains(&provider.to_ascii_lowercase().as_str()) =>
+        {
+            format!("{}::{name}", provider.to_ascii_lowercase())
+        }
+        _ => model.to_string(),
+    }
+}
+
 fn normalize_llm_endpoint(endpoint: &str) -> Option<String> {
     let endpoint = endpoint.trim();
     if endpoint.is_empty() {
@@ -690,6 +696,16 @@ fn normalize_llm_endpoint(endpoint: &str) -> Option<String> {
     } else {
         format!("{endpoint}/")
     })
+}
+
+/// The provider a model name belongs to.
+///
+/// That is `provider::model`, `provider:model` for the providers in [`SINGLE_COLON_PROVIDERS`],
+/// or genai's name-based detection (`gpt-4o` → `OpenAI`): the provider
+/// [`normalize_model_name`] makes genai chat with, so listing and chat agree.
+#[must_use]
+pub fn model_provider(model: &str) -> Option<AdapterKind> {
+    AdapterKind::from_model(&normalize_model_name(model)).ok()
 }
 
 // Private helper functions
