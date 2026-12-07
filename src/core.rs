@@ -342,7 +342,7 @@ fn param_header_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)^\s*(?:cypher\s+)?((?:[a-z_][a-z0-9_]*\s*=\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\[[^\]]*\]|\{[^}]*\}|\([^)]*\)|[^\s,]+)\s*,?\s*)+)(match|optional|call|return|with|unwind|create|merge)\b"#,
+            r#"(?is)^\s*(?:cypher\s+)?((?:[a-z_][a-z0-9_]*\s*=\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\[[^\]]*\]|\{[^}]*\}|\([^)]*\)|[^\s,]+)\s*,?\s*)+)(match|optional|call|return|with|unwind|create|merge|load\s+csv)\b"#,
         )
         .expect("valid param header regex")
     })
@@ -1496,6 +1496,18 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("See https://neo4j.com/docs and run: MATCH (n) RETURN n"),
             "MATCH (n) RETURN n"
+        );
+    }
+
+    #[test]
+    fn load_csv_ends_a_parameter_header() {
+        assert_eq!(
+            clean_generated_cypher_response("CYPHER url='file://x.csv' LOAD CSV FROM $url AS row RETURN row"),
+            "CYPHER url='file://x.csv' LOAD CSV FROM $url AS row RETURN row"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("url='file://x.csv' LOAD CSV FROM $url AS row RETURN row"),
+            "CYPHER url='file://x.csv' LOAD CSV FROM $url AS row RETURN row"
         );
     }
 }
