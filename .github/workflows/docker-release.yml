@@ -329,6 +329,9 @@ jobs:
       matrix:
         platform: [linux/amd64, linux/arm64]
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Normalize Docker owner
         run: echo "OWNER_LOWER=$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
@@ -419,6 +422,10 @@ jobs:
             --entrypoint /bin/sh \
             "${TEST_IMAGE}" \
             -c 'test -x /app/text-to-cypher && supervisord --version && id appuser && test -d /app/skills && SKILL_COUNT=$(find /app/skills -name skill.md | wc -l) && echo "Found ${SKILL_COUNT} skill(s) in /app/skills" && test "${SKILL_COUNT}" -gt 0'
+
+          # Start the published image and check it really works on this platform.
+          echo "🧪 Smoke-testing ${TEST_IMAGE} on ${PLATFORM}..."
+          SMOKE_STARTUP_TIMEOUT=300 ./scripts/docker-smoke-test.sh "${TEST_IMAGE}" "${PLATFORM}"
 
           echo "✅ Image verification completed successfully for ${PLATFORM}"
 
