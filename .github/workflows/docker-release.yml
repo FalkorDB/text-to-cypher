@@ -299,6 +299,10 @@ jobs:
             --platforms "linux/amd64" \
             --image-name "text-to-cypher"
           
+          # Start the local image and check it really works before anything is pushed.
+          echo "🧪 Smoke-testing the local image..."
+          ./scripts/docker-smoke-test.sh "text-to-cypher:${{ steps.extract_version.outputs.release_tag }}"
+          
           echo "🐳 Building and pushing multi-platform Docker image..."
           ./docker-build.sh \
             --version "${{ steps.extract_version.outputs.release_tag }}" \
@@ -310,6 +314,7 @@ jobs:
           
           echo "📊 Build Summary:"
           echo "  - Local Build (amd64): ✅ Success"
+          echo "  - Smoke test (amd64): ✅ Passed"
           echo "  - Docker Hub (${OWNER_LOWER}, multi-platform): ✅ Success"
           echo "  - Cypher skills ref: ${{ env.CYPHER_SKILLS_REF }}"
           
