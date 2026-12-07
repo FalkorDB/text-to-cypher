@@ -211,9 +211,10 @@ impl CypherValidator {
                     }
                 }
                 '/' if chars.peek() == Some(&'/') => {
+                    // A line comment ends at the line break, whether it is \n, \r\n or a lone \r.
                     for inner in chars.by_ref() {
-                        if inner == '\n' {
-                            out.push('\n');
+                        if matches!(inner, '\n' | '\r') {
+                            out.push(inner);
                             break;
                         }
                     }
@@ -261,7 +262,7 @@ impl CypherValidator {
                 }
                 '/' if chars.peek() == Some(&'/') => {
                     for inner in chars.by_ref() {
-                        if inner == '\n' {
+                        if matches!(inner, '\n' | '\r') {
                             break;
                         }
                     }
@@ -547,5 +548,14 @@ mod tests {
         ] {
             assert_eq!(CypherValidator::unterminated_literal_or_comment(query), None, "{query}");
         }
+    }
+
+    #[test]
+    fn a_line_comment_ends_at_a_lone_carriage_return() {
+        // The `)` after the comment is code: the query has one parenthesis too many.
+        let result = CypherValidator::validate("MATCH (n) // note\rRETURN n)");
+        assert!(!result.is_valid, "the bracket after the comment must be checked");
+        let result = CypherValidator::validate("MATCH (n) // note\rRETURN n");
+        assert!(result.is_valid, "{:?}", result.errors);
     }
 }
