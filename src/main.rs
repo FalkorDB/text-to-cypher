@@ -765,12 +765,15 @@ async fn graph_delete_endpoint(
 async fn graph_delete_row(data: serde_json::Value) -> Result<serde_json::Value, String> {
     let graph_name = required_str_field(&data, "graph_name", "Graph name cannot be empty")?;
 
-    match delete_graph(&graph_name).await {
+    let deleted = delete_graph(&graph_name).await;
+    // Invalidate whether or not the delete worked: a graph that "does not exist" may have been
+    // deleted by another client, and its schema must not outlive it here. Invalidate for every
+    // connection: the same database can be cached under several connection strings (e.g.
+    // `falkor://` and `redis://`, `localhost` and `127.0.0.1`).
+    AppConfig::get().schema_cache.invalidate_graph(&graph_name);
+    match deleted {
         Ok(result) => {
             tracing::info!("Successfully deleted graph: {}", graph_name);
-            // Invalidate for every connection: the same database can be cached under several
-            // connection strings (e.g. `falkor://` and `redis://`, `localhost` and `127.0.0.1`).
-            AppConfig::get().schema_cache.invalidate_graph(&graph_name);
             tracing::debug!("Delete result: {}", result);
             Ok(serde_json::json!({
                 "message": format!("Graph '{graph_name}' deleted successfully"),
