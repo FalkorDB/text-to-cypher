@@ -50,18 +50,19 @@ echo "✅ REST API is up"
 
 # FalkorDB can come up a moment after the REST API; retry the first write.
 for ((i = 0; i < 30; i++)); do
-    reply=$(graph_query "CREATE (:SmokePerson {name: 'Ann'})-[:KNOWS]->(:SmokePerson {name: 'Bob'})" || true)
+    reply=$(graph_query "CREATE (:SmokePerson {name: 'Ann'})-[:KNOWS]->(:SmokePerson {name: 'Bob'})") ||
+        reply='{"error":"write query request failed"}'
     echo "$reply" | grep -q '"error"' || break
     sleep 1
 done
 echo "$reply" | grep -q '"error"' && fail "write query failed: $reply"
 echo "✅ Write query ran"
 
-reply=$(graph_query "MATCH (p:SmokePerson) RETURN p.name ORDER BY p.name")
+reply=$(graph_query "MATCH (p:SmokePerson) RETURN p.name ORDER BY p.name") || fail "read query request failed"
 echo "$reply" | grep -q '"Ann"' && echo "$reply" | grep -q '"Bob"' || fail "read query returned: $reply"
 echo "✅ Read query returned the data"
 
-schema=$(curl -sS "$BASE/get_schema/$GRAPH")
+schema=$(curl -sS "$BASE/get_schema/$GRAPH") || fail "/get_schema request failed"
 echo "$schema" | grep -q 'SmokePerson' || fail "schema is missing the SmokePerson label: $schema"
 echo "✅ Schema discovered"
 
@@ -69,10 +70,11 @@ curl -sS "$BASE/list_graphs" | grep -q "$GRAPH" || fail "/list_graphs does not l
 echo "✅ Graph listed"
 
 # /load_csv reads files from FalkorDB's import folder, as Snowflake uses it.
-docker exec "$NAME" sh -c 'printf "name\nCarol\n" > /var/lib/FalkorDB/import/smoke.csv && chown appuser /var/lib/FalkorDB/import/smoke.csv'
+docker exec "$NAME" sh -c 'printf "name\nCarol\n" > /var/lib/FalkorDB/import/smoke.csv && chown appuser /var/lib/FalkorDB/import/smoke.csv' ||
+    fail "could not write the test CSV into the import folder"
 body=$(jq -cn --arg g "$GRAPH" '{data: [[0, {graph_name: $g, csv_file: "smoke.csv",
     cypher_query: "LOAD CSV WITH HEADERS FROM '\''file://smoke.csv'\'' AS row CREATE (p:SmokePerson {name: row.name}) RETURN p.name"}]]}')
-reply=$(curl -sS -X POST "$BASE/load_csv" -H 'Content-Type: application/json' -d "$body")
+reply=$(curl -sS -X POST "$BASE/load_csv" -H 'Content-Type: application/json' -d "$body") || fail "/load_csv request failed"
 echo "$reply" | grep -q '"Carol"' || fail "/load_csv returned: $reply"
 echo "✅ /load_csv loaded a file from the import folder"
 
