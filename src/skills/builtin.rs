@@ -91,6 +91,8 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
     // indented: there a fence may be indented four or more columns.
     let mut in_list_item = false;
     for line in content.lines() {
+        // Code inside a block quote (`> ~~~`, `> > CREATE ...`) is read without its quote markers.
+        let line = strip_block_quote_markers(line);
         let trimmed = line.trim_start();
         // Indentation in columns; a tab advances to the next multiple of four.
         let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t')).fold(0, |columns, c| {
@@ -149,6 +151,19 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
 
 /// Whether a line (without its indentation) is a Markdown heading: one to six `#` followed by a
 /// space, a tab or the end of the line (`#hashtag` and `#1 rule` are text).
+/// A line without its Markdown block-quote markers: each `>` indented less than four spaces,
+/// with the one optional space after it. Nested quotes (`> > text`) lose every marker.
+fn strip_block_quote_markers(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let indent = rest.len() - rest.trim_start_matches(' ').len();
+        match rest[indent..].strip_prefix('>') {
+            Some(after) if indent < 4 => rest = after.strip_prefix(' ').unwrap_or(after),
+            _ => return rest,
+        }
+    }
+}
+
 fn is_atx_heading(trimmed: &str) -> bool {
     let hashes = trimmed.chars().take_while(|&c| c == '#').count();
     (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|c| c == ' ' || c == '\t')
@@ -388,5 +403,17 @@ mod tests {
         assert!(!teaches_write_cypher("Notes\n#hashtag\n    SET is forbidden.\n"));
         assert!(teaches_write_cypher("# Example\n    CREATE (n:X)\n"));
         assert!(teaches_write_cypher("###### Example\n    CREATE (n:X)\n"));
+    }
+
+    // -- Code blocks inside block quotes are scanned
+
+    #[test]
+    fn teaches_write_cypher_scans_code_in_block_quotes() {
+        assert!(teaches_write_cypher("> Example:\n> ~~~cypher\n> CREATE (n)\n> ~~~\n"));
+        assert!(teaches_write_cypher("> > ```\n> > MATCH (n) DELETE n\n> > ```\n"));
+        assert!(teaches_write_cypher(">Example:\n>\n>     MERGE (n:X)\n"));
+        assert!(!teaches_write_cypher(
+            "> Writes such as CREATE are rejected.\n> ~~~\n> MATCH (n) RETURN n\n> ~~~\n"
+        ));
     }
 }
