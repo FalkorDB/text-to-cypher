@@ -100,6 +100,21 @@ elif [[ "$PLATFORMS" == *,* ]]; then
     PLATFORMS="${LOCAL_PLATFORM}"
 fi
 
+# Resolve "latest" to the newest release tag, so the image is tagged with its real version and
+# Docker's build cache (keyed by VERSION) picks up new releases.
+if [ "$VERSION" = "latest" ]; then
+    LATEST_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/FalkorDB/text-to-cypher/releases/latest) || {
+        echo -e "${RED}Could not resolve the latest release; pass --version <tag>.${NC}"
+        exit 1
+    }
+    VERSION="${LATEST_URL##*/}"
+    if [[ ! "$VERSION" =~ ^v[0-9] ]]; then
+        echo -e "${RED}Could not resolve the latest release (got '${VERSION}'); pass --version <tag>.${NC}"
+        exit 1
+    fi
+    echo -e "${BLUE}Latest release: ${VERSION}${NC}"
+fi
+
 echo -e "${YELLOW}Building Docker image with buildx...${NC}"
 echo -e "${BLUE}Version: ${VERSION}${NC}"
 echo -e "${BLUE}Platforms: ${PLATFORMS}${NC}"
