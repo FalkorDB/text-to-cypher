@@ -781,10 +781,14 @@ async fn graph_delete_row(data: serde_json::Value) -> Result<serde_json::Value, 
     }
 }
 
-/// Largest `file` or `cypher` field `/graph_query_upload` accepts: 100 MiB, the largest CSV
-/// `FalkorDB` itself loads. Larger fields are refused with 413 while they arrive, so an upload
-/// can't make the server buffer more than this.
-const MAX_UPLOAD_FIELD_BYTES: usize = 100 * 1024 * 1024;
+/// Largest `file` field `/graph_query_upload` accepts: 100 MiB, the largest CSV `FalkorDB`
+/// itself loads. Larger fields are refused with 413 while they arrive, so an upload can't make
+/// the server buffer more than this.
+const MAX_UPLOAD_FILE_BYTES: usize = 100 * 1024 * 1024;
+
+/// Largest `cypher` field `/graph_query_upload` accepts: 1 MiB. A query is copied and rewritten
+/// several times before it reaches `FalkorDB`, so it gets a much smaller limit than the CSV.
+const MAX_UPLOAD_QUERY_BYTES: usize = 1024 * 1024;
 
 /// Reads a multipart field as UTF-8 text, refusing it with 413 once it exceeds `max_bytes`.
 #[allow(clippy::future_not_send)]
@@ -817,7 +821,7 @@ async fn read_text_field(
     responses(
         (status = 200, description = "Query executed successfully with uploaded CSV", body = String, content_type = "application/json"),
         (status = 400, description = "Query execution failed or invalid form data", body = ErrorResponse),
-        (status = 413, description = "The 'file' or 'cypher' field is larger than 100 MiB")
+        (status = 413, description = "The 'file' field is larger than 100 MiB or the 'cypher' field is larger than 1 MiB")
     )
 )]
 #[post("/graph_query_upload/{graph_name}")]
@@ -843,11 +847,10 @@ async fn graph_query_upload_endpoint(
 
         match field_name.as_deref() {
             Some(name @ ("file" | "cypher")) => {
-                let content = read_text_field(&mut field, name, MAX_UPLOAD_FIELD_BYTES).await?;
                 if name == "file" {
-                    csv_content = Some(content);
+                    csv_content = Some(read_text_field(&mut field, name, MAX_UPLOAD_FILE_BYTES).await?);
                 } else {
-                    cypher_query = Some(content);
+                    cypher_query = Some(read_text_field(&mut field, name, MAX_UPLOAD_QUERY_BYTES).await?);
                 }
             }
             other => {
@@ -1539,9 +1542,9 @@ async fn graph_query_with_csv(
     csv_content: String,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
-        "graph_query_with_csv called with graph_name: {}, query: {}, csv_content length: {}",
+        "graph_query_with_csv called with graph_name: {}, query length: {}, csv_content length: {}",
         graph_name,
-        query,
+        query.len(),
         csv_content.len()
     );
 
@@ -1564,7 +1567,7 @@ async fn graph_query_with_csv(
     let query = rewrite_csv_uris(&query, &filename);
 
     tracing::info!("Extracted CSV filename from query: {filename}");
-    tracing::info!("query is: {query}");
+    tracing::debug!("query is: {query}");
 
     // Run the FalkorDB operations in a blocking context
     let imported_graph = graph_name.clone();
