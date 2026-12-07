@@ -50,6 +50,9 @@ fn rest_keeps_serving_when_the_mcp_port_is_taken() {
     let rest_port = free_port();
     // A directory without a .env file, so only the variables set here apply.
     let workdir = tempfile::tempdir().unwrap();
+    // The server logs to stdout; keep it so the test can check that MCP really failed.
+    let log_path = workdir.path().join("server.log");
+    let log = std::fs::File::create(&log_path).unwrap();
 
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_text-to-cypher"))
@@ -59,7 +62,7 @@ fn rest_keeps_serving_when_the_mcp_port_is_taken() {
             // MCP only starts when both are set.
             .env("DEFAULT_MODEL", "openai::gpt-4o-mini")
             .env("DEFAULT_KEY", "test-key")
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(log))
             .stderr(Stdio::null())
             .spawn()
             .expect("start the server"),
@@ -79,8 +82,20 @@ fn rest_keeps_serving_when_the_mcp_port_is_taken() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains("openai::gpt-4o-mini"), "{response}");
 
-    // MCP has failed by now; the process must still be running and REST still answering.
-    std::thread::sleep(Duration::from_secs(2));
+    // Wait for MCP to report the failure, so the test can't pass with MCP simply not started.
+    let failure = format!("MCP server on port {mcp_port} failed");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&log_path).unwrap().contains(&failure) {
+        assert!(
+            Instant::now() < deadline,
+            "MCP did not report the busy port within 30s:\n{}",
+            std::fs::read_to_string(&log_path).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // The process must still be running and REST still answering.
+    std::thread::sleep(Duration::from_secs(1));
     assert!(
         server.0.try_wait().unwrap().is_none(),
         "the server exited after the MCP failure"
