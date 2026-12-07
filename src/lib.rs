@@ -617,7 +617,9 @@ impl TextToCypherClient {
     ///
     /// With a custom endpoint ([`Self::with_llm_endpoint`]) only the provider of the client's
     /// model is listed, with exactly the models that endpoint serves, and an error is returned
-    /// if the endpoint can't be listed.
+    /// if the endpoint can't be listed. A model name that names no provider (`qwen2.5-7b`) is
+    /// listed with the `Ollama` protocol, the one it chats with, so on a server that only speaks
+    /// the `OpenAI` protocol the error suggests naming the model `openai::<model>`.
     ///
     /// # Example
     ///
