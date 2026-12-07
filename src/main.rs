@@ -2183,7 +2183,8 @@ async fn main() -> std::io::Result<()> {
     let mcp_handle = if config.should_start_mcp_server() {
         Some(tokio::spawn(async move {
             match run_mcp_server(mcp_port, rest_port).await {
-                Ok(()) => tracing::warn!("MCP server on port {mcp_port} stopped; the REST API keeps running"),
+                // Also the normal path on shutdown (Ctrl-C, SIGTERM), so not a warning.
+                Ok(()) => tracing::info!("MCP server on port {mcp_port} stopped"),
                 Err(e) => {
                     tracing::error!(
                         "MCP server on port {mcp_port} failed: {e}. The REST API keeps running without MCP"
