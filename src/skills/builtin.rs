@@ -79,10 +79,10 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
         normalized.split_whitespace().any(|word| WRITE_CLAUSES.contains(&word))
     };
 
-    // The open fence's character and length; a fence closes on the same character, at least as long.
-    // The open fence's character, length and the indentation of the block it sits in: 0 at top
-    // level, the fence's own indentation inside a list item.
-    let mut fence: Option<(char, usize, usize)> = None;
+    // The open fence's character, length, the indentation of the block it sits in (0 at top
+    // level, the fence's own indentation inside a list item) and how many block quotes it is in.
+    // A fence closes on the same character, at least as long.
+    let mut fence: Option<(char, usize, usize, usize)> = None;
     // Whether the previous line left a paragraph open. Indented code can't interrupt a paragraph
     // (an indented line there is a continuation of the text), but it may follow a blank line or
     // a heading.
@@ -92,7 +92,14 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
     let mut in_list_item = false;
     for line in content.lines() {
         // Code inside a block quote (`> ~~~`, `> > CREATE ...`) is read without its quote markers.
-        let line = strip_block_quote_markers(line);
+        // Inside a fence only the fence's own quote markers are removed: in a top-level fence,
+        // `> ~~~` is a line of code, not a quoted closing fence.
+        let open_quotes = fence.map_or(usize::MAX, |(_, _, _, quotes)| quotes);
+        let (line, quotes) = strip_block_quote_markers(line, open_quotes);
+        if fence.is_some() && quotes < open_quotes {
+            // The block quote holding the fence has ended, and the fence with it.
+            fence = None;
+        }
         let trimmed = line.trim_start();
         // Indentation in columns; a tab advances to the next multiple of four.
         let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t')).fold(0, |columns, c| {
@@ -106,7 +113,7 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
             (run >= 3).then_some((c, run, blank_after))
         });
 
-        if let Some((open_char, open_len, open_indent)) = fence {
+        if let Some((open_char, open_len, open_indent, _)) = fence {
             // A closer matches the opener and is indented less than four columns within the block
             // the fence sits in (at most three spaces at top level); deeper, it is code.
             let closes = fence_marker.is_some_and(|(c, len, blank_after)| {
@@ -130,7 +137,7 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
         };
         if let Some((c, len, _)) = fence_marker.filter(valid_opener) {
             let container_indent = if indent < 4 { 0 } else { indent };
-            fence = Some((c, len, container_indent));
+            fence = Some((c, len, container_indent, quotes));
             paragraph_open = false;
         } else if trimmed.is_empty() {
             // A list item continues across blank lines; a paragraph doesn't.
@@ -149,21 +156,28 @@ pub(super) fn teaches_write_cypher(content: &str) -> bool {
     false
 }
 
-/// Whether a line (without its indentation) is a Markdown heading: one to six `#` followed by a
-/// space, a tab or the end of the line (`#hashtag` and `#1 rule` are text).
-/// A line without its Markdown block-quote markers: each `>` indented less than four spaces,
-/// with the one optional space after it. Nested quotes (`> > text`) lose every marker.
-fn strip_block_quote_markers(line: &str) -> &str {
+/// A line without its first `max` Markdown block-quote markers, and how many were removed. A
+/// marker is a `>` indented less than four spaces, with the one optional space after it; nested
+/// quotes (`> > text`) have one per level.
+fn strip_block_quote_markers(
+    line: &str,
+    max: usize,
+) -> (&str, usize) {
     let mut rest = line;
-    loop {
+    let mut removed = 0;
+    while removed < max {
         let indent = rest.len() - rest.trim_start_matches(' ').len();
         match rest[indent..].strip_prefix('>') {
             Some(after) if indent < 4 => rest = after.strip_prefix(' ').unwrap_or(after),
-            _ => return rest,
+            _ => break,
         }
+        removed += 1;
     }
+    (rest, removed)
 }
 
+/// Whether a line (without its indentation) is a Markdown heading: one to six `#` followed by a
+/// space, a tab or the end of the line (`#hashtag` and `#1 rule` are text).
 fn is_atx_heading(trimmed: &str) -> bool {
     let hashes = trimmed.chars().take_while(|&c| c == '#').count();
     (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|c| c == ' ' || c == '\t')
@@ -414,6 +428,17 @@ mod tests {
         assert!(teaches_write_cypher(">Example:\n>\n>     MERGE (n:X)\n"));
         assert!(!teaches_write_cypher(
             "> Writes such as CREATE are rejected.\n> ~~~\n> MATCH (n) RETURN n\n> ~~~\n"
+        ));
+    }
+
+    #[test]
+    fn a_quote_marker_inside_a_top_level_fence_is_code() {
+        // `> ~~~` is a line of the fence's code, so the fence stays open and CREATE is code.
+        assert!(teaches_write_cypher("~~~\n> ~~~\nCREATE (n)\n~~~\n"));
+        assert!(teaches_write_cypher("```\n> ```\nCREATE (n)\n```\n"));
+        // A fence inside a quote ends with the quote; what follows is prose.
+        assert!(!teaches_write_cypher(
+            "> ~~~\n> MATCH (n) RETURN n\nWrites such as CREATE are rejected.\n"
         ));
     }
 }
