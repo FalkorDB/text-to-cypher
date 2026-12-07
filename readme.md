@@ -567,11 +567,14 @@ Once running, access the services at:
 # Build locally using the build script
 ./docker-build.sh
 
-# Or build manually (defaults to SKILLS_REF=main for local/dev builds)
-docker build -t text-to-cypher:latest .
+# Or build manually (defaults to SKILLS_REF=main for local/dev builds). Pass the release to
+# package: with the default VERSION=latest, Docker's cache can keep an older binary, so
+# add --no-cache when building latest.
+docker build --build-arg VERSION=v0.3.1 -t text-to-cypher:v0.3.1 .
+docker build --no-cache -t text-to-cypher:latest .
 
 # For reproducible production builds, pass a pinned FalkorDB/skills ref
-docker build --build-arg SKILLS_REF=<falkordb-skills-commit-sha> -t text-to-cypher:latest .
+docker build --build-arg VERSION=v0.3.1 --build-arg SKILLS_REF=<falkordb-skills-commit-sha> -t text-to-cypher:v0.3.1 .
 ```
 
 #### Using Pre-built Images

@@ -358,8 +358,8 @@ pub struct TokenUsage {
 The library uses the [genai](https://crates.io/crates/genai) crate, which supports:
 
 - **OpenAI**: `gpt-4o-mini`, `gpt-4o`, `gpt-4-turbo`, etc.
-- **Anthropic**: `anthropic:claude-3-5-sonnet-20241022`, `anthropic:claude-3-opus-20240229`
-- **Google Gemini**: `gemini:gemini-2.0-flash-exp`, `gemini:gemini-1.5-pro`
+- **Anthropic**: `anthropic::claude-3-5-sonnet-20241022`, `anthropic::claude-3-opus-20240229`
+- **Google Gemini**: `gemini::gemini-2.0-flash-exp`, `gemini::gemini-1.5-pro`
 - **And more**: Check [genai documentation](https://docs.rs/genai/latest/genai/) for full list
 
 ## Error Handling
