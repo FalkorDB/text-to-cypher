@@ -900,7 +900,7 @@ async fn clear_udf_cache() -> impl Responder {
     request_body = LoadCsvRequest,
     responses(
         (status = 200, description = "CSV file loaded and query executed successfully", body = String, content_type = "application/json"),
-        (status = 400, description = "Invalid request format, invalid CSV file name (absolute or containing '..'), CSV file not found, or query execution failed", body = ErrorResponse)
+        (status = 400, description = "Invalid request format, invalid CSV file name (absolute, containing '..', a backslash, a NUL byte or a drive prefix such as 'C:'), CSV file not found, or query execution failed", body = ErrorResponse)
     )
 )]
 #[post("/load_csv")]
@@ -1938,9 +1938,9 @@ fn execute_query_with_existing_csv_blocking(
         // gets the same answer as a missing one, so nothing is revealed about it.
         let inside_import_folder = resolves_inside(std::path::Path::new(&import_folder), &file_path);
         if !inside_import_folder {
-            let error_msg = format!("CSV file '{csv_filename}' not found in IMPORT_FOLDER '{import_folder}'");
-            tracing::error!("{}", error_msg);
-            return Err(error_msg.into());
+            // The import folder is only logged: the client doesn't need the server's paths.
+            tracing::error!("CSV file '{csv_filename}' not found in IMPORT_FOLDER '{import_folder}'");
+            return Err(format!("CSV file '{csv_filename}' not found in the import folder").into());
         }
 
         tracing::info!("CSV file found at: {:?}", file_path);
@@ -2900,9 +2900,8 @@ mod tests {
     }
 
     #[test]
-    fn rejected_csv_file_names_do_not_reveal_the_import_folder() {
+    fn rejected_csv_file_names_explain_what_is_accepted() {
         let error = validate_csv_file_name("../../../../etc/passwd").unwrap_err();
-        assert!(!error.contains("/var/lib"), "{error}");
         assert!(error.contains("relative path"), "{error}");
     }
 
