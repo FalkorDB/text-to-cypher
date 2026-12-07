@@ -1029,6 +1029,13 @@ mod tests {
             true,
         )
         .await;
+        let reversed = execute_cypher_query(
+            "MATCH p = (:Emp {n: 'dev'})<-[:MANAGES]-(:Emp) RETURN p",
+            &graph,
+            &connection,
+            true,
+        )
+        .await;
 
         let info: FalkorConnectionInfo = connection.as_str().try_into().expect("connection info");
         let client = build_falkordb_async_client(info).await.expect("client");
@@ -1036,7 +1043,11 @@ mod tests {
 
         let result = result.expect("path query");
         assert!(!result.contains("unparseable"), "{result}");
-        assert_eq!(result, r#"(:Emp {n: "boss"})-[:MANAGES]-(:Emp {n: "dev"})"#);
+        assert_eq!(result, r#"(:Emp {n: "boss"})-[:MANAGES]->(:Emp {n: "dev"})"#);
+        assert_eq!(
+            reversed.expect("reversed path query"),
+            r#"(:Emp {n: "dev"})<-[:MANAGES]-(:Emp {n: "boss"})"#
+        );
     }
 
     #[tokio::test]

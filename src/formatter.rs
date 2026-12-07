@@ -233,7 +233,17 @@ fn format_falkor_value(value: &FalkorValue) -> String {
                 if i > 0
                     && let Some(edge) = path.relationships.get(i - 1)
                 {
-                    path_str.push_str(&format_falkor_value(&FalkorValue::Edge(edge.clone())));
+                    let undirected = format_falkor_value(&FalkorValue::Edge(edge.clone()));
+                    // A path can follow a relationship either way; show which way it points.
+                    if edge.dst_node_id == node.entity_id && edge.src_node_id != node.entity_id {
+                        path_str.push_str(&undirected);
+                        path_str.push('>');
+                    } else if edge.src_node_id == node.entity_id && edge.dst_node_id != node.entity_id {
+                        path_str.push('<');
+                        path_str.push_str(&undirected);
+                    } else {
+                        path_str.push_str(&undirected);
+                    }
                 }
                 path_str.push_str(&format_falkor_value(&FalkorValue::Node(node.clone())));
             }
@@ -781,5 +791,49 @@ mod tests {
         let out = format_falkor_value(&FalkorValue::String("a\u{2028}2. forged\u{2029}b\u{0085}3. x".into()));
         assert_eq!(out, r#""a\u20282. forged\u2029b\u00853. x""#);
         assert!(!out.contains(['\u{2028}', '\u{2029}', '\u{0085}']));
+    }
+
+    fn emp(
+        id: i64,
+        n: &str,
+    ) -> Node {
+        Node {
+            entity_id: id,
+            labels: vec!["Emp".to_string()],
+            properties: HashMap::from([("n".to_string(), FalkorValue::String(n.to_string()))]),
+        }
+    }
+
+    fn manages(
+        src: i64,
+        dst: i64,
+    ) -> Edge {
+        Edge {
+            entity_id: 10,
+            relationship_type: "MANAGES".to_string(),
+            src_node_id: src,
+            dst_node_id: dst,
+            properties: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn paths_show_which_way_each_relationship_points() {
+        let path =
+            |nodes, relationships| format_falkor_value(&FalkorValue::Path(falkordb::Path { nodes, relationships }));
+        // boss -> dev, walked from boss and from dev.
+        assert_eq!(
+            path(vec![emp(1, "boss"), emp(2, "dev")], vec![manages(1, 2)]),
+            r#"(:Emp {n: "boss"})-[:MANAGES]->(:Emp {n: "dev"})"#
+        );
+        assert_eq!(
+            path(vec![emp(2, "dev"), emp(1, "boss")], vec![manages(1, 2)]),
+            r#"(:Emp {n: "dev"})<-[:MANAGES]-(:Emp {n: "boss"})"#
+        );
+        // A self-loop has no direction to show.
+        assert_eq!(
+            path(vec![emp(1, "boss"), emp(1, "boss")], vec![manages(1, 1)]),
+            r#"(:Emp {n: "boss"})-[:MANAGES]-(:Emp {n: "boss"})"#
+        );
     }
 }
