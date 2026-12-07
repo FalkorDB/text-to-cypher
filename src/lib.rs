@@ -864,4 +864,50 @@ mod tests {
             assert_eq!(client.model, model);
         }
     }
+
+    /// The key a client would send for `model`, if it sends one.
+    async fn resolved_key(
+        client: &genai::Client,
+        model: &str,
+    ) -> Option<String> {
+        match client.resolve_service_target(model).await.unwrap().auth {
+            genai::resolver::AuthData::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// `list_models` and `list_all_models` list through `model_listing_client`; its key must
+    /// reach only the provider of the client's own model, however that model is written.
+    #[tokio::test]
+    async fn the_model_listing_client_sends_the_key_only_to_the_models_provider() {
+        for model in ["gpt-4o-mini", "openai::gpt-4o-mini", "openai:gpt-4o-mini"] {
+            let listing = TextToCypherClient::new(model, "sk-openai", "falkor://127.0.0.1:6379").model_listing_client();
+            assert_eq!(
+                resolved_key(&listing, "openai::gpt-4o-mini").await.as_deref(),
+                Some("sk-openai"),
+                "{model}"
+            );
+            for other in [
+                "anthropic::claude-3-5-haiku-latest",
+                "gemini::gemini-2.0-flash",
+                "groq::llama-3.1-8b-instant",
+            ] {
+                // Another provider may resolve its own key from the environment; only the
+                // OpenAI key must never be sent to it.
+                assert_ne!(
+                    resolved_key(&listing, other).await.as_deref(),
+                    Some("sk-openai"),
+                    "{model}: the OpenAI key must not be sent for {other}"
+                );
+            }
+        }
+
+        // A name genai doesn't recognise is used with Ollama, so the key stays away from OpenAI.
+        let listing =
+            TextToCypherClient::new("my-local-model", "sk-openai", "falkor://127.0.0.1:6379").model_listing_client();
+        assert_ne!(
+            resolved_key(&listing, "openai::gpt-4o-mini").await.as_deref(),
+            Some("sk-openai")
+        );
+    }
 }
