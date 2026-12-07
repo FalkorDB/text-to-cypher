@@ -213,7 +213,8 @@ impl AppConfig {
         let env_loaded = dotenvy::dotenv().is_ok();
         let falkordb_connection =
             non_empty_env("FALKORDB_CONNECTION").unwrap_or_else(|| "falkor://127.0.0.1:6379".to_string());
-        let default_model = non_empty_env("DEFAULT_MODEL");
+        // Normalized once here, so /configured-model reports the name that is actually used.
+        let default_model = non_empty_env("DEFAULT_MODEL").map(|model| normalize_model_name(&model));
         let default_key = non_empty_env("DEFAULT_KEY");
         let schema_cache = SchemaCache::new(100);
 

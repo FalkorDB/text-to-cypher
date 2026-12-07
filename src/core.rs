@@ -171,6 +171,8 @@ pub async fn generate_cypher_query_with_context_and_usage(
     udfs: &str,
     token_usage: &mut TokenUsage,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
+    // Library callers may pass `provider:model`; genai only reads `provider::model`.
+    let model = &normalize_model_name(model);
     let use_tools = skill_catalog.is_some_and(|c| !c.is_empty()) && skills::supports_tool_calling(model);
 
     let mut genai_chat_request =
@@ -512,6 +514,7 @@ pub async fn generate_final_answer_with_confidence(
     model: &str,
     token_usage: &mut TokenUsage,
 ) -> Result<(String, Option<u8>), Box<dyn Error + Send + Sync>> {
+    let model = &normalize_model_name(model);
     let genai_chat_request = create_answer_chat_request(chat_request, cypher_query, cypher_result);
 
     let chat_response = client
@@ -1104,5 +1107,27 @@ mod tests {
             AdapterKind::from_model(&normalize_model_name("anthropic:claude-3-5-haiku-latest")).unwrap(),
             AdapterKind::Anthropic
         );
+    }
+
+    #[test]
+    fn every_single_colon_provider_resolves_to_itself() {
+        for (provider, adapter) in [
+            ("openai", AdapterKind::OpenAI),
+            ("anthropic", AdapterKind::Anthropic),
+            ("gemini", AdapterKind::Gemini),
+            ("groq", AdapterKind::Groq),
+            ("cohere", AdapterKind::Cohere),
+            ("deepseek", AdapterKind::DeepSeek),
+            ("xai", AdapterKind::Xai),
+            ("ollama", AdapterKind::Ollama),
+        ] {
+            let model = normalize_model_name(&format!("{provider}:some-model"));
+            assert_eq!(model, format!("{provider}::some-model"));
+            assert_eq!(AdapterKind::from_model(&model).unwrap(), adapter, "{provider}");
+        }
+        // Already in genai's form, the name is left alone (normalizing twice changes nothing).
+        assert_eq!(normalize_model_name("openai::gpt-4o"), "openai::gpt-4o");
+        // A provider with no model name is passed on as written; the provider rejects it.
+        assert_eq!(normalize_model_name("openai:"), "openai::");
     }
 }
