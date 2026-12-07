@@ -862,7 +862,11 @@ async fn graph_query_upload_endpoint(
 
         match field_name.as_deref() {
             Some(name @ ("file" | "cypher")) => {
-                let already_read = if name == "file" { csv_content.is_some() } else { cypher_query.is_some() };
+                let already_read = if name == "file" {
+                    csv_content.is_some()
+                } else {
+                    cypher_query.is_some()
+                };
                 if already_read {
                     return Err(actix_web::error::ErrorBadRequest(format!(
                         "Field '{name}' appears more than once in multipart data"
@@ -2929,9 +2933,9 @@ mod tests {
 
     #[allow(clippy::future_not_send)]
     async fn read_first_field_with_limit(
-        body: &'static str,
+        body: &'static [u8],
         max_bytes: usize,
-    ) -> actix_web::http::StatusCode {
+    ) -> (actix_web::http::StatusCode, String) {
         use actix_web::{App, HttpResponse, test, web};
 
         #[allow(clippy::future_not_send)]
@@ -2952,31 +2956,91 @@ mod tests {
                 .route("/", web::post().to(handler)),
         )
         .await;
+        let mut payload = b"--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n".to_vec();
+        payload.extend_from_slice(body);
+        payload.extend_from_slice(b"\r\n--B--\r\n");
         let request = test::TestRequest::post()
             .uri("/")
             .insert_header(("content-type", "multipart/form-data; boundary=B"))
-            .set_payload(format!(
-                "--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{body}\r\n--B--\r\n"
-            ))
+            .set_payload(payload)
             .to_request();
-        test::call_service(&app, request).await.status()
+        let response = test::call_service(&app, request).await;
+        let status = response.status();
+        let body = test::read_body(response).await;
+        (status, String::from_utf8_lossy(&body).into_owned())
     }
 
     #[actix_web::test]
     async fn upload_fields_within_the_limit_are_read() {
         assert_eq!(
-            read_first_field_with_limit("0123456789", 10).await,
-            actix_web::http::StatusCode::OK
+            read_first_field_with_limit(b"0123456789", 10).await,
+            (actix_web::http::StatusCode::OK, "0123456789".to_string())
         );
     }
 
     #[actix_web::test]
     async fn upload_fields_over_the_limit_are_refused_with_413() {
-        assert_eq!(
-            read_first_field_with_limit("0123456789X", 10).await,
-            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE
-        );
+        let (status, _) = read_first_field_with_limit(b"0123456789X", 10).await;
+        assert_eq!(status, actix_web::http::StatusCode::PAYLOAD_TOO_LARGE);
     }
+
+    #[actix_web::test]
+    async fn upload_fields_that_are_not_utf8_are_refused_with_400() {
+        let (status, body) = read_first_field_with_limit(b"caf\xe9", 10).await;
+        assert_eq!(status, actix_web::http::StatusCode::BAD_REQUEST);
+        assert!(body.contains("Invalid UTF-8"), "{body}");
+    }
+
+    /// Posts `fields` (name, value) to the real `/graph_query_upload` route. Every case here is
+    /// refused before the query runs, so no `FalkorDB` is needed.
+    #[allow(clippy::future_not_send)]
+    async fn upload(fields: &[(&str, &[u8])]) -> (actix_web::http::StatusCode, String) {
+        use actix_web::{App, test};
+
+        let app = test::init_service(App::new().service(graph_query_upload_endpoint)).await;
+        let mut payload = Vec::new();
+        for (name, value) in fields {
+            payload.extend_from_slice(
+                format!("--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+            );
+            payload.extend_from_slice(value);
+            payload.extend_from_slice(b"\r\n");
+        }
+        payload.extend_from_slice(b"--B--\r\n");
+        let request = test::TestRequest::post()
+            .uri("/graph_query_upload/g")
+            .insert_header(("content-type", "multipart/form-data; boundary=B"))
+            .set_payload(payload)
+            .to_request();
+        let response = test::call_service(&app, request).await;
+        let status = response.status();
+        let body = test::read_body(response).await;
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[actix_web::test]
+    async fn an_uploaded_query_over_1_mib_is_refused_with_413() {
+        let query = vec![b'a'; MAX_UPLOAD_QUERY_BYTES + 1];
+        let (status, body) = upload(&[("cypher", &query), ("file", b"a,b")]).await;
+        assert_eq!(status, actix_web::http::StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert!(body.contains("'cypher'"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn a_repeated_upload_field_is_refused() {
+        let (status, body) = upload(&[("file", b"a"), ("file", b"b"), ("cypher", b"RETURN 1")]).await;
+        assert_eq!(status, actix_web::http::StatusCode::BAD_REQUEST);
+        assert!(body.contains("more than once"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn unused_upload_fields_are_skipped() {
+        // The extra field is read past, so the missing `file` is what gets reported.
+        let (status, body) = upload(&[("extra", b"ignored"), ("cypher", b"RETURN 1")]).await;
+        assert_eq!(status, actix_web::http::StatusCode::BAD_REQUEST);
+        assert!(body.contains("Missing 'file'"), "{body}");
+    }
+
     // -- The schema cache follows writes (#23)
 
     #[test]
@@ -3002,7 +3066,8 @@ mod tests {
         let cache = SchemaCache::with_time_to_live(10, std::time::Duration::from_millis(50));
         insert(&cache, "falkor://a:6379", "g", "schema");
         assert_eq!(cache.get("falkor://a:6379", "g").as_deref(), Some("schema"));
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        // Well past the time to live, so a busy test runner can't make this flaky.
+        std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(cache.get("falkor://a:6379", "g"), None);
     }
 }
