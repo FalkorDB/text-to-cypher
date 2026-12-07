@@ -455,9 +455,15 @@ const QUERY_START_KEYWORDS: [&str; 9] = [
 /// Drops prose the model wrote before the query (`Here is the query: MATCH ...`).
 ///
 /// Clause keywords are also ordinary English words ("return every person", "with a
-/// filter"), so a keyword only marks the start of the query when it is written in upper
-/// case, or starts a line, or follows a colon. If no keyword qualifies, the earliest one
-/// is used, as before.
+/// filter"), so the start is chosen in this order:
+/// 1. a keyword introduced by a colon and whitespace (`... the query: MATCH`), which is how
+///    models present a query, even when a keyword appears earlier in the prose (`The RETURN
+///    clause is used in the query: MATCH ...`);
+/// 2. otherwise the earliest keyword that looks like a clause: written in upper case,
+///    starting a line, following a comment, or followed by clause syntax (`match (`);
+/// 3. otherwise the earliest keyword, as before.
+///
+/// Keywords inside `//` and `/* */` comments in the prose are never the start.
 fn trim_to_first_cypher_keyword(query: &str) -> &str {
     // Comments before the query are skipped: `// RETURN is a note\nMATCH ...`, `/* scan */ match ...`.
     let trimmed = skip_leading_comments(query);
@@ -466,35 +472,92 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
     }
 
     // Prose isn't tokenised as Cypher: an apostrophe in "Here's the query:" is not a string
-    // delimiter. Only whole `//` comment lines are left out, so a keyword in such a line is
-    // never taken as the start of the query.
+    // delimiter. Only comments are recognised, and only where a comment can start in prose.
     let lower = trimmed.to_ascii_lowercase();
-    let in_comment_line = |index: usize| {
-        let line_start = trimmed[..index].rfind('\n').map_or(0, |newline| newline + 1);
-        trimmed[line_start..].trim_start().starts_with("//")
-    };
+    let comments = prose_comment_spans(trimmed);
+    let in_comment = |index: usize| comments.iter().any(|span| span.contains(&index));
     let candidates: Vec<(usize, &str)> = QUERY_START_KEYWORDS
         .iter()
         .flat_map(|keyword| find_words(&lower, keyword).map(move |index| (index, *keyword)))
-        .filter(|&(index, _)| !in_comment_line(index))
+        .filter(|&(index, _)| !in_comment(index))
         .filter(|&(index, keyword)| keyword != "load" || is_load_csv(&lower[index..]))
         .collect();
+    let introduced_by_colon = |&(index, _): &(usize, &str)| {
+        let before = &trimmed[..index];
+        before.ends_with(char::is_whitespace) && before.trim_end().ends_with(':')
+    };
     let looks_like_clause = |&(index, keyword): &(usize, &str)| {
         let written = &trimmed[index..index + keyword.len()];
         let before = trimmed[..index].trim_end_matches([' ', '\t']);
         written.bytes().all(|byte| byte.is_ascii_uppercase())
             || before.is_empty()
-            || before.ends_with(['\n', ':'])
+            || before.ends_with('\n')
             || before.ends_with("*/")
+            || introduced_by_colon(&(index, keyword))
+            || followed_by_clause_syntax(keyword, &lower[index + keyword.len()..])
+    };
+    let earliest = |filter: &dyn Fn(&(usize, &str)) -> bool| {
+        candidates
+            .iter()
+            .filter(|candidate| filter(candidate))
+            .map(|&(index, _)| index)
+            .min()
     };
 
-    candidates
-        .iter()
-        .filter(|candidate| looks_like_clause(candidate))
-        .map(|&(index, _)| index)
-        .min()
-        .or_else(|| candidates.iter().map(|&(index, _)| index).min())
+    earliest(&introduced_by_colon)
+        .or_else(|| earliest(&looks_like_clause))
+        .or_else(|| earliest(&|_| true))
         .map_or(trimmed, |index| &trimmed[index..])
+}
+
+/// Byte ranges of the `//` and `/* */` comments in text that mixes prose and Cypher. A comment
+/// only starts at the beginning of the text or after whitespace, so `http://` in prose is not
+/// one; quotes are not tracked, since prose apostrophes aren't string delimiters.
+fn prose_comment_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let can_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        let end = match (bytes[i], bytes[i + 1]) {
+            (b'/', b'/') if can_start => Some(text[i..].find('\n').map_or(bytes.len(), |offset| i + offset)),
+            (b'/', b'*') if can_start => {
+                Some(text[i + 2..].find("*/").map_or(bytes.len(), |offset| i + 2 + offset + 2))
+            }
+            _ => None,
+        };
+        if let Some(end) = end {
+            spans.push(i..end);
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// Whether `rest` (lower-cased, right after `keyword`) continues the way that clause does in
+/// Cypher: `match (`, `optional match`, `create (`, `merge (`, `unwind [` / `unwind $`, or
+/// `call db.labels(` / `call {`. `return` and `with` are left out: what follows them in Cypher
+/// (`return n`) looks like English too.
+fn followed_by_clause_syntax(
+    keyword: &str,
+    rest: &str,
+) -> bool {
+    let rest = rest.trim_start();
+    match keyword {
+        "match" | "create" | "merge" => rest.starts_with('('),
+        "optional" => rest.strip_prefix("match").is_some_and(|after| is_word_boundary(after, 0)),
+        "unwind" => rest.starts_with(['[', '$']),
+        "call" => {
+            let name_len = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+                .count();
+            rest.starts_with('{') || (rest[..name_len].contains('.') && rest[name_len..].trim_start().starts_with('('))
+        }
+        _ => false,
+    }
 }
 
 /// `query` without the whitespace and `//` / `/* */` comments it starts with.
@@ -1377,6 +1440,62 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response(r"/* p */ s='x\'y,  z', n=1 MATCH (m {v: $s}) RETURN m"),
             r"CYPHER s='x\'y,  z' n=1 MATCH (m {v: $s}) RETURN m"
+        );
+    }
+
+    // -- Choosing where the query starts after prose
+
+    #[test]
+    fn lowercase_clause_after_inline_prose_is_kept() {
+        assert_eq!(
+            clean_generated_cypher_response("Here you go, match (n) RETURN n"),
+            "match (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Try this, optional match (n) RETURN n"),
+            "optional match (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Then call db.labels() YIELD label RETURN label"),
+            "call db.labels() YIELD label RETURN label"
+        );
+    }
+
+    #[test]
+    fn a_keyword_introduced_by_a_colon_wins_over_uppercase_prose() {
+        assert_eq!(
+            clean_generated_cypher_response("The RETURN clause is followed by the query: MATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        // A label right after a colon is not an introduction: there is no space.
+        assert_eq!(
+            clean_generated_cypher_response("Sure MATCH (n:Create) RETURN n"),
+            "MATCH (n:Create) RETURN n"
+        );
+    }
+
+    #[test]
+    fn a_query_spanning_lines_after_prose_keeps_its_first_clause() {
+        assert_eq!(
+            clean_generated_cypher_response("Sure! MATCH (n:Person)\nRETURN n"),
+            "MATCH (n:Person) RETURN n"
+        );
+    }
+
+    #[test]
+    fn keywords_in_comments_after_prose_are_not_the_start() {
+        assert_eq!(
+            clean_generated_cypher_response("Here is the query: // MATCH is just a note\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Here is the query: /* MATCH is only an example */ MATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        // `//` in a URL is not a comment.
+        assert_eq!(
+            clean_generated_cypher_response("See https://neo4j.com/docs and run: MATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
         );
     }
 }
