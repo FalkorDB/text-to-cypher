@@ -171,6 +171,8 @@ pub async fn generate_cypher_query_with_context_and_usage(
     udfs: &str,
     token_usage: &mut TokenUsage,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
+    // Library callers may pass `provider:model`; genai only reads `provider::model`.
+    let model = &normalize_model_name(model);
     let use_tools = skill_catalog.is_some_and(|c| !c.is_empty()) && skills::supports_tool_calling(model);
 
     let mut genai_chat_request =
@@ -512,6 +514,7 @@ pub async fn generate_final_answer_with_confidence(
     model: &str,
     token_usage: &mut TokenUsage,
 ) -> Result<(String, Option<u8>), Box<dyn Error + Send + Sync>> {
+    let model = &normalize_model_name(model);
     let genai_chat_request = create_answer_chat_request(chat_request, cypher_query, cypher_result);
 
     let chat_response = client
@@ -590,25 +593,28 @@ pub fn create_genai_client_with_endpoint(
 /// Why building a `GenAI` client can panic: `genai` reports a failure to build its HTTP client.
 const GENAI_CLIENT_BUILD_FAILED: &str = "failed to build the GenAI HTTP client";
 
-/// Providers recognised before a single colon (`openai:gpt-4o-mini`). genai itself only
-/// reads `provider::model` and treats a single colon as an Ollama tag (`llama3:8b`), so only
-/// cloud provider names that never start an Ollama tag are listed here, plus `ollama`.
+/// Providers whose single-colon model names (`openai:gpt-4o-mini`) are rewritten to genai's
+/// `provider::model` form: the cloud providers, whose names never start an Ollama model tag,
+/// plus `ollama:` itself as an explicit namespace. Other names before a single colon are
+/// Ollama tags, such as `mistral:7b` or `qwen2.5:7b`, and stay as they are.
 const SINGLE_COLON_PROVIDERS: [&str; 8] =
     ["openai", "anthropic", "gemini", "groq", "cohere", "deepseek", "xai", "ollama"];
 
-/// The provider a model name belongs to: `provider::model`, `provider:model` for the providers
-/// in [`SINGLE_COLON_PROVIDERS`], or genai's name-based detection (`gpt-4o` → `OpenAI`).
+/// Accepts `provider:model` as well as genai's `provider::model`.
+///
+/// genai only treats `::` as a provider namespace; with one colon it falls back to Ollama, so
+/// `openai:gpt-4o-mini` was sent to a local Ollama server. Names that already use `::`, have
+/// no provider prefix, or are Ollama tags (`llama3:8b`) are returned unchanged.
 #[must_use]
-pub fn model_provider(model: &str) -> Option<AdapterKind> {
-    if !model.contains("::") {
-        if let Some((prefix, _)) = model.split_once(':') {
-            let prefix = prefix.to_ascii_lowercase();
-            if SINGLE_COLON_PROVIDERS.contains(&prefix.as_str()) {
-                return AdapterKind::from_lower_str(&prefix);
-            }
+pub fn normalize_model_name(model: &str) -> String {
+    match model.split_once(':') {
+        Some((provider, name))
+            if !name.starts_with(':') && SINGLE_COLON_PROVIDERS.contains(&provider.to_ascii_lowercase().as_str()) =>
+        {
+            format!("{}::{name}", provider.to_ascii_lowercase())
         }
+        _ => model.to_string(),
     }
-    AdapterKind::from_model(model).ok()
 }
 
 fn normalize_llm_endpoint(endpoint: &str) -> Option<String> {
@@ -622,6 +628,16 @@ fn normalize_llm_endpoint(endpoint: &str) -> Option<String> {
     } else {
         format!("{endpoint}/")
     })
+}
+
+/// The provider a model name belongs to.
+///
+/// That is `provider::model`, `provider:model` for the providers in [`SINGLE_COLON_PROVIDERS`],
+/// or genai's name-based detection (`gpt-4o` → `OpenAI`): the provider
+/// [`normalize_model_name`] makes genai chat with, so listing and chat agree.
+#[must_use]
+pub fn model_provider(model: &str) -> Option<AdapterKind> {
+    AdapterKind::from_model(&normalize_model_name(model)).ok()
 }
 
 // Private helper functions
@@ -1151,6 +1167,68 @@ mod tests {
             Some(AdapterKind::Ollama),
             "an Ollama tag, not the Mistral cloud"
         );
+    }
+
+    #[test]
+    fn single_colon_names_chat_with_the_provider_they_are_listed_under() {
+        for provider in SINGLE_COLON_PROVIDERS {
+            let name = format!("{provider}:some-model");
+            assert_eq!(normalize_model_name(&name), format!("{provider}::some-model"));
+            assert_eq!(model_provider(&name), AdapterKind::from_lower_str(provider), "{name}");
+        }
+        // Ollama tags and names without a prefix are left alone.
+        assert_eq!(normalize_model_name("llama3:8b"), "llama3:8b");
+        assert_eq!(normalize_model_name("gpt-4o-mini"), "gpt-4o-mini");
+    }
+
+    /// The answer for a single-colon `openai:` model goes to the endpoint's OpenAI chat API,
+    /// the protocol it is listed with, not to Ollama's `/api/chat`.
+    #[tokio::test]
+    async fn a_single_colon_openai_model_chats_over_the_openai_protocol() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0_u8; 65536];
+            let read = socket.read(&mut request).await.unwrap();
+            let request_line = String::from_utf8_lossy(&request[..read])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let body = serde_json::json!({
+                "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            request_line
+        });
+
+        let client = create_genai_client_with_endpoint(Some("k"), Some(&endpoint));
+        let question = ChatRequest {
+            messages: vec![crate::chat::ChatMessage {
+                role: crate::chat::ChatRole::User,
+                content: "How many?".to_string(),
+            }],
+        };
+        let mut usage = TokenUsage::default();
+        // Only where the request went matters here, not whether the answer parses.
+        let _ =
+            generate_final_answer_with_confidence(&question, "RETURN 1", "1", &client, "openai:m", &mut usage).await;
+
+        let request_line = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("the endpoint was never called")
+            .unwrap();
+        assert!(request_line.contains("/v1/chat/completions"), "{request_line}");
     }
 
     #[tokio::test]
