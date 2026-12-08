@@ -88,13 +88,24 @@ reply=$("${CURL[@]}" -X POST "$BASE/load_csv" -H 'Content-Type: application/json
 grep -q '"Carol"' <<<"$reply" || fail "/load_csv returned: $reply"
 echo "✅ /load_csv loaded a file from the import folder"
 
+# A FalkorDB crash leaves no "exited:" line in the logs: the database browser that run.sh starts
+# in the background keeps the logging pipe open, so the wrapper never exits. Query the database
+# once more so one that died during the test fails here.
+reply=$(graph_query "MATCH (p:SmokePerson {name: 'Carol'}) RETURN p.name") || fail "final query request failed"
+grep -q '"Carol"' <<<"$reply" || fail "FalkorDB stopped answering during the test: $reply"
+echo "✅ FalkorDB still answers"
+
 [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" = "true" ] || fail "container stopped during the test"
-# A program that crashed during the test shows as an unexpected exit; one that kept crashing
-# also enters FATAL. The logs are read in full before searching them: piping them into
-# `grep -q` would let grep stop at the first match, fail `docker logs` with a broken pipe, and
-# with pipefail turn the match into a pass.
+# Both supervised programs are meant to run for the container's lifetime, so any "exited:"
+# line means one stopped during the test, even one supervisord restarted. The exit status
+# can't tell a crash apart: each program runs as `bash -c 'exec <program> | while read ...'`
+# without pipefail, so the wrapper reports the logging loop's status 0 ("exit status 0;
+# expected") when the program itself fails. A program that kept crashing also enters FATAL.
+# The logs are read in full before searching them: piping them into `grep -q` would let grep
+# stop at the first match, fail `docker logs` with a broken pipe, and with pipefail turn the
+# match into a pass.
 logs=$(docker logs "$NAME" 2>&1)
-if crashes=$(grep -E 'entered FATAL state|exited: .*; not expected' <<<"$logs"); then
+if crashes=$(grep -E 'entered FATAL state|exited: ' <<<"$logs"); then
     fail "a supervised program crashed:
 $crashes"
 fi
