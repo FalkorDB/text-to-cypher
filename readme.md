@@ -606,12 +606,40 @@ Run all tests:
 # Run library tests only
 cargo test --lib
 
-# Run all tests including integration tests
+# Run the unit, binary and doc tests (no database needed)
 cargo test
 
 # Run with output
 cargo test -- --nocapture
 ```
+
+### Integration tests
+
+[tests/falkordb.rs](tests/falkordb.rs) runs against a real FalkorDB: schema discovery, query
+execution, UDF discovery, and the full question-to-answer flow with a stubbed LLM, so it needs no
+API key. This starts a throwaway FalkorDB, runs the tests with the `integration` feature against
+it, and stops it again (it is removed when stopped), keeping the tests' exit status. The tests wait
+up to 30 seconds for FalkorDB to answer, and fail with a clear message if it does not. If the
+container can't start, for example because port 6379 is taken, the tests don't run:
+
+```bash
+docker run -d --rm --name falkordb-test -p 6379:6379 falkordb/falkordb:latest &&
+  (trap 'docker stop falkordb-test >/dev/null' EXIT
+   FALKORDB_TEST_URL=falkor://127.0.0.1:6379 cargo test --features integration)
+```
+
+To use a FalkorDB that is already running somewhere else, skip the container and point the tests
+at it (the default is `falkor://127.0.0.1:6379`):
+
+```bash
+FALKORDB_TEST_URL=falkor://my-host:6379 cargo test --features integration
+```
+
+CI runs these on pull requests and pushes to `master` against `falkordb/falkordb:latest`, and every
+night at 02:00 UTC against `falkordb/falkordb:edge`, so a FalkorDB change that breaks text-to-cypher is
+caught before it is released. A failed or hung nightly is reported through the shared FalkorDB
+reporter. To test another image tag, run the `integration` workflow by hand and set
+`falkordb_image_tag`.
 
 ## Development
 

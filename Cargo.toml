@@ -2,7 +2,7 @@
 name = "text-to-cypher"
 version = "0.3.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "A library and REST API for translating natural language text to Cypher queries using AI models"
 license = "MIT"
 repository = "https://github.com/FalkorDB/text-to-cypher"
@@ -24,6 +24,8 @@ default = ["server", "falkordb-tracing"]
 # image; dependents that build the library with `default-features = false` (e.g. the napi bindings)
 # opt out, keeping their build lean and avoiding the deep async+tracing recursion-limit cost.
 falkordb-tracing = ["falkordb/tracing"]
+# Builds the tests in `tests/falkordb.rs`, which need a running FalkorDB (`FALKORDB_TEST_URL`).
+integration = []
 server = [
     "dep:actix-web",
     "dep:actix-multipart",
@@ -49,7 +51,7 @@ serde_yaml_ng = "0.10"
 tracing = { version = "0.1", features = ["default"] }
 tokio = { version = "1.52.3", features = ["full"] }
 genai = "0.7.0"
-falkordb = { version = "0.10.3", features = ["tokio"] }
+falkordb = { version = "0.11.4", features = ["tokio"] }
 # `falkordb` returns `redis::Value` from `udf_list`; depend on the same redis (cargo unifies to one
 # copy) so we can parse the `GRAPH.UDF LIST` reply in `src/udf.rs`.
 redis = { version = "1", default-features = false }

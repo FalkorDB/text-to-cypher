@@ -299,6 +299,10 @@ jobs:
             --platforms "linux/amd64" \
             --image-name "text-to-cypher"
           
+          # Start the local image and check it really works before anything is pushed.
+          echo "🧪 Smoke-testing the local image..."
+          ./scripts/docker-smoke-test.sh "text-to-cypher:${{ steps.extract_version.outputs.release_tag }}"
+          
           echo "🐳 Building and pushing multi-platform Docker image..."
           ./docker-build.sh \
             --version "${{ steps.extract_version.outputs.release_tag }}" \
@@ -310,6 +314,7 @@ jobs:
           
           echo "📊 Build Summary:"
           echo "  - Local Build (amd64): ✅ Success"
+          echo "  - Smoke test (amd64): ✅ Passed"
           echo "  - Docker Hub (${OWNER_LOWER}, multi-platform): ✅ Success"
           echo "  - Cypher skills ref: ${{ env.CYPHER_SKILLS_REF }}"
           
@@ -324,6 +329,9 @@ jobs:
       matrix:
         platform: [linux/amd64, linux/arm64]
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Normalize Docker owner
         run: echo "OWNER_LOWER=$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
@@ -414,6 +422,10 @@ jobs:
             --entrypoint /bin/sh \
             "${TEST_IMAGE}" \
             -c 'test -x /app/text-to-cypher && supervisord --version && id appuser && test -d /app/skills && SKILL_COUNT=$(find /app/skills -name skill.md | wc -l) && echo "Found ${SKILL_COUNT} skill(s) in /app/skills" && test "${SKILL_COUNT}" -gt 0'
+
+          # Start the published image and check it really works on this platform.
+          echo "🧪 Smoke-testing ${TEST_IMAGE} on ${PLATFORM}..."
+          SMOKE_STARTUP_TIMEOUT=300 ./scripts/docker-smoke-test.sh "${TEST_IMAGE}" "${PLATFORM}"
 
           echo "✅ Image verification completed successfully for ${PLATFORM}"
 
