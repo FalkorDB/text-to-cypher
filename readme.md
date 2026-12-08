@@ -614,14 +614,16 @@ execution, UDF discovery, and the full question-to-answer flow with a stubbed LL
 API key. Start FalkorDB, then enable the `integration` feature:
 
 ```bash
-docker run -d -p 6379:6379 falkordb/falkordb:latest
+docker run -d --name falkordb-test -p 6379:6379 falkordb/falkordb:latest
+# Wait up to 30 seconds for FalkorDB to accept connections
+for _ in $(seq 30); do docker exec falkordb-test redis-cli ping >/dev/null 2>&1 && break; sleep 1; done
 cargo test --features integration
 ```
 
 Set `FALKORDB_TEST_URL` to use another server (default `falkor://127.0.0.1:6379`).
 
-CI runs these on every pull request and push against `falkordb/falkordb:latest`, and every night at
-02:00 UTC against `falkordb/falkordb:edge`, so a FalkorDB change that breaks text-to-cypher is
+CI runs these on pull requests and pushes to `master` against `falkordb/falkordb:latest`, and every
+night at 02:00 UTC against `falkordb/falkordb:edge`, so a FalkorDB change that breaks text-to-cypher is
 caught before it is released. A failed or hung nightly is reported through the shared FalkorDB
 reporter. To test another image tag, run the `integration` workflow by hand and set
 `falkordb_image_tag`.
