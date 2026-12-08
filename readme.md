@@ -611,24 +611,21 @@ cargo test -- --nocapture
 
 [tests/falkordb.rs](tests/falkordb.rs) runs against a real FalkorDB: schema discovery, query
 execution, UDF discovery, and the full question-to-answer flow with a stubbed LLM, so it needs no
-API key. Start FalkorDB, then enable the `integration` feature:
+API key. Start FalkorDB, wait until it answers, then enable the `integration` feature:
 
 ```bash
 docker run -d --name falkordb-test -p 6379:6379 falkordb/falkordb:latest
-# Wait up to 30 seconds for FalkorDB to accept connections, then run the tests
-ready=no
-for _ in $(seq 30); do
-  docker exec falkordb-test redis-cli ping >/dev/null 2>&1 && { ready=yes; break; }
-  sleep 1
-done
-if [ "$ready" = yes ]; then
-  cargo test --features integration
-else
-  echo "FalkorDB did not start within 30 seconds" >&2
-fi
+for _ in $(seq 30); do docker exec falkordb-test redis-cli ping >/dev/null 2>&1 && break; sleep 1; done
+# Fails with an error, and skips the tests, if FalkorDB is not answering after 30 seconds
+docker exec falkordb-test redis-cli ping && cargo test --features integration
 ```
 
-Set `FALKORDB_TEST_URL` to use another server (default `falkor://127.0.0.1:6379`).
+To use a FalkorDB that is already running somewhere else, skip the container and point the tests
+at it (the default is `falkor://127.0.0.1:6379`):
+
+```bash
+FALKORDB_TEST_URL=falkor://my-host:6379 cargo test --features integration
+```
 
 CI runs these on pull requests and pushes to `master` against `falkordb/falkordb:latest`, and every
 night at 02:00 UTC against `falkordb/falkordb:edge`, so a FalkorDB change that breaks text-to-cypher is
