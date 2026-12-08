@@ -401,6 +401,10 @@ struct GraphDeleteRequest {
     data: Vec<serde_json::Value>,
 }
 
+/// Snowflake-format batch for `/load_csv`: `{"data": [[row, {"graph_name", "csv_file", "cypher_query"}], ...]}`.
+///
+/// `csv_file` must be a relative path inside `FalkorDB`'s `IMPORT_FOLDER` (`data.csv` or
+/// `sub/data.csv`); `..` and absolute paths are rejected.
 #[derive(Serialize, Deserialize, ToSchema, Debug)]
 struct LoadCsvRequest {
     data: Vec<serde_json::Value>,
@@ -1021,7 +1025,7 @@ async fn clear_udf_cache() -> impl Responder {
     request_body = LoadCsvRequest,
     responses(
         (status = 200, description = "CSV file loaded and query executed successfully", body = String, content_type = "application/json"),
-        (status = 400, description = "Invalid request format, CSV file not found, or query execution failed", body = ErrorResponse)
+        (status = 400, description = "Invalid request format, invalid CSV file name (absolute, containing '..', a backslash, a NUL byte or a drive prefix such as 'C:'), CSV file not found, or query execution failed", body = ErrorResponse)
     )
 )]
 #[post("/load_csv")]
@@ -1051,9 +1055,50 @@ async fn log_import_folder_files() {
     }
 }
 
+/// Checks that a `/load_csv` file name stays inside `FalkorDB`'s `IMPORT_FOLDER`.
+///
+/// Only a relative path made of plain names is accepted (`data.csv`, `sub/data.csv`).
+/// `..`, absolute paths, backslashes and drive prefixes (`C:`) are rejected, on every platform,
+/// before the server touches the filesystem, so the endpoint can't be used to probe which
+/// files exist elsewhere. Symlinks inside the folder are handled when the file is looked up:
+/// a path that resolves outside the folder is reported as not found.
+fn validate_csv_file_name(csv_file: &str) -> Result<(), String> {
+    use std::path::{Component, Path};
+
+    // Backslashes and drive letters are rejected on every platform: on Unix they are ordinary
+    // characters, but they mean "another directory" or "another drive" to anyone reading the
+    // name, and a Windows host would honour them.
+    let has_windows_path_syntax = csv_file.contains('\\')
+        || (csv_file.as_bytes().get(1) == Some(&b':') && csv_file.as_bytes()[0].is_ascii_alphabetic());
+    let is_plain_relative_path = !csv_file.contains('\0')
+        && !has_windows_path_syntax
+        && Path::new(csv_file)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    if is_plain_relative_path {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid CSV file name '{csv_file}': it must be a relative path inside the import folder, without '..'"
+        ))
+    }
+}
+
+/// Whether `file` exists and, with every symlink resolved, lies inside `folder`.
+fn resolves_inside(
+    folder: &std::path::Path,
+    file: &std::path::Path,
+) -> bool {
+    match (std::fs::canonicalize(folder), std::fs::canonicalize(file)) {
+        (Ok(folder), Ok(file)) => file.starts_with(folder),
+        _ => false,
+    }
+}
+
 /// Runs one `/load_csv` row: `{"graph_name": ..., "csv_file": ..., "cypher_query": ...}`.
 async fn load_csv_row(data: serde_json::Value) -> Result<serde_json::Value, String> {
     let csv_file = required_str_field(&data, "csv_file", "CSV file name cannot be empty")?;
+    validate_csv_file_name(&csv_file)?;
     let cypher_query = required_str_field(&data, "cypher_query", "Cypher query cannot be empty")?;
     let graph_name = required_str_field(&data, "graph_name", "Graph name cannot be empty")?;
     tracing::info!(
@@ -2055,11 +2100,14 @@ fn execute_query_with_existing_csv_blocking(
         let file_path = PathBuf::from(&import_folder).join(csv_filename);
         tracing::info!("Expected CSV file path: {:?}", file_path);
 
-        // Check if the file exists
-        if !file_path.exists() {
-            let error_msg = format!("CSV file '{csv_filename}' not found in IMPORT_FOLDER '{import_folder}'");
-            tracing::error!("{}", error_msg);
-            return Err(error_msg.into());
+        // Check that the file exists and, once links are resolved, is still inside the import
+        // folder: a symlink placed in the folder could otherwise point anywhere. A file outside
+        // gets the same answer as a missing one, so nothing is revealed about it.
+        let inside_import_folder = resolves_inside(std::path::Path::new(&import_folder), &file_path);
+        if !inside_import_folder {
+            // The import folder is only logged: the client doesn't need the server's paths.
+            tracing::error!("CSV file '{csv_filename}' not found in IMPORT_FOLDER '{import_folder}'");
+            return Err(format!("CSV file '{csv_filename}' not found in the import folder").into());
         }
 
         tracing::info!("CSV file found at: {:?}", file_path);
@@ -3175,5 +3223,62 @@ mod tests {
             non_blank(Some("/data/import ".to_string())).as_deref(),
             Some("/data/import ")
         );
+    }
+
+    #[test]
+    fn csv_file_names_inside_the_import_folder_are_accepted() {
+        for name in ["data.csv", "sub/data.csv", "./data.csv", "my file.csv", "Ünï.csv"] {
+            assert!(validate_csv_file_name(name).is_ok(), "{name} should be accepted");
+        }
+    }
+
+    #[test]
+    fn csv_file_names_leaving_the_import_folder_are_rejected() {
+        for name in [
+            "../data.csv",
+            "../../../../etc/passwd",
+            "sub/../../data.csv",
+            "/etc/passwd",
+            "/root/.bashrc",
+            "data.csv\0",
+            "C:\\outside.csv",
+            "c:outside.csv",
+            "\\\\server\\share\\outside.csv",
+            "sub\\..\\..\\outside.csv",
+        ] {
+            assert!(validate_csv_file_name(name).is_err(), "{name:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rejected_csv_file_names_explain_what_is_accepted() {
+        let error = validate_csv_file_name("../../../../etc/passwd").unwrap_err();
+        assert!(error.contains("relative path"), "{error}");
+    }
+
+    // -- Symlinks in the import folder can't reach outside it
+
+    #[test]
+    fn csv_paths_must_resolve_inside_the_import_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("import");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(folder.join("data.csv"), "a\n").unwrap();
+        std::fs::write(outside.join("secret.csv"), "s\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, folder.join("external")).unwrap();
+
+        assert!(resolves_inside(&folder, &folder.join("data.csv")));
+        assert!(!resolves_inside(&folder, &folder.join("missing.csv")));
+        #[cfg(unix)]
+        {
+            assert!(
+                !resolves_inside(&folder, &folder.join("external/secret.csv")),
+                "link leaves the folder"
+            );
+            assert!(!resolves_inside(&folder, &folder.join("external/missing.csv")));
+        }
     }
 }

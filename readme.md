@@ -147,6 +147,10 @@ cargo run --example list_client_models --no-default-features
 > `ollama:` prefix (`ollama:deepseek:latest`). On a server
 > that only speaks the OpenAI protocol, such as LM Studio or vLLM, `list_all_models` then
 > returns an error that suggests the prefix, so name the model `openai::<model>` there.
+>
+> The client's API key is only sent to the provider of the client's model. Other
+> providers are queried with their own credentials (for example `ANTHROPIC_API_KEY`), so
+> an OpenAI key is never sent to Anthropic, Google or any other provider.
 
 There is also a lower-level [`list_models` example](examples/list_models.rs) that calls
 the `core::list_adapter_models` / `core::list_all_models` functions directly:
@@ -295,6 +299,8 @@ Values are returned as JSON:
 | value the client could not parse | `{"type": "unparseable", "error": "..."}` |
 
 The CSV load endpoints (`/load_csv`, `/graph_query_upload/{graph_name}`) keep returning only the rows, without column names.
+
+For `/load_csv`, `csv_file` must be a relative path inside FalkorDB's `IMPORT_FOLDER`, such as `data.csv` or `sub/data.csv`. Paths containing `..` and absolute paths are rejected.
 
 ## Configuration
 
