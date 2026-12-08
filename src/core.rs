@@ -598,7 +598,7 @@ const GENAI_CLIENT_BUILD_FAILED: &str = "failed to build the GenAI HTTP client";
 /// namespace. Other names before a single colon are Ollama tags, such as `mistral:7b` or
 /// `qwen2.5:7b`, and stay as they are.
 ///
-/// A local Ollama model whose name is one of these providers, such as `deepseek:latest` or
+/// A local Ollama model named after one of the cloud providers, such as `deepseek:latest` or
 /// `groq:latest`, is therefore sent to that cloud provider. Prefix it with `ollama:` to use
 /// the local model: `ollama:deepseek:latest` (or `ollama::deepseek:latest`).
 const SINGLE_COLON_PROVIDERS: [&str; 8] =
