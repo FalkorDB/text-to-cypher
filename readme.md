@@ -611,13 +611,12 @@ cargo test -- --nocapture
 
 [tests/falkordb.rs](tests/falkordb.rs) runs against a real FalkorDB: schema discovery, query
 execution, UDF discovery, and the full question-to-answer flow with a stubbed LLM, so it needs no
-API key. Start FalkorDB, wait until it answers, then enable the `integration` feature:
+API key. Start FalkorDB, then enable the `integration` feature. The tests wait up to 30 seconds
+for FalkorDB to answer, and fail with a clear message if it does not:
 
 ```bash
-docker run -d --name falkordb-test -p 6379:6379 falkordb/falkordb:latest
-for _ in $(seq 30); do docker exec falkordb-test redis-cli ping >/dev/null 2>&1 && break; sleep 1; done
-# Fails with an error, and skips the tests, if FalkorDB is not answering after 30 seconds
-docker exec falkordb-test redis-cli ping && cargo test --features integration
+docker run -d --rm -p 6379:6379 falkordb/falkordb:latest
+cargo test --features integration
 ```
 
 To use a FalkorDB that is already running somewhere else, skip the container and point the tests
