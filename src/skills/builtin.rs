@@ -142,8 +142,11 @@ fn markdown_code_teaches_write_cypher(content: &str) -> bool {
             continue;
         }
 
-        // A list item's marker is not part of its content: `- ```cypher` opens a fence.
-        let item = list_marker_len(trimmed).map(|len| {
+        // A list item's marker is not part of its content: `- ```cypher` opens a fence. A marker
+        // indented as far as code would be (four columns, or four past the content of the item
+        // it sits in) is not a marker: `    1. CREATE ...` is indented code (or paragraph text).
+        let code_column = list_content.map_or(4, |content| content + 4);
+        let item = list_marker_len(trimmed).filter(|_| indent < code_column).map(|len| {
             let content = &trimmed[len..];
             let body = content.trim_start_matches([' ', '\t']);
             let marker_end = columns(&trimmed[..len], indent);
@@ -157,9 +160,10 @@ fn markdown_code_teaches_write_cypher(content: &str) -> bool {
         }
         if item.is_none()
             && list_content.is_some_and(|content| indent < content)
-            && (!paragraph_open || fence_marker(trimmed).is_some())
+            && (!paragraph_open || fence_marker(trimmed).is_some() || interrupts_paragraph(trimmed))
         {
-            // Text back at the margin ends the list item, unless it continues its paragraph.
+            // Text back at the margin ends the list item, unless it continues its paragraph. A
+            // fence, a heading or a rule can't continue a paragraph, so they always end it.
             list_content = None;
         }
 
@@ -245,6 +249,12 @@ fn strip_block_quote_markers(
         removed += 1;
     }
     (rest, removed)
+}
+
+/// Whether a line (without its indentation) starts a block that ends an open paragraph instead of
+/// continuing it: a heading, or a rule of three or more `-`.
+fn interrupts_paragraph(trimmed: &str) -> bool {
+    is_atx_heading(trimmed) || (is_underline(trimmed) && trimmed.matches('-').count() >= 3)
 }
 
 /// Whether a line (without its indentation) is a Markdown heading: one to six `#` followed by a
@@ -559,6 +569,32 @@ mod tests {
         // A fence inside a quote ends with the quote; what follows is prose.
         assert!(!teaches_write_cypher(
             "> ~~~\n> MATCH (n) RETURN n\nWrites such as CREATE are rejected.\n"
+        ));
+    }
+
+    #[test]
+    fn a_list_marker_indented_as_code_is_code() {
+        // Four columns at the margin make indented code, even when the line starts like a list item.
+        assert!(teaches_write_cypher("Run:\n\n    1. CREATE (n:X)\n"));
+        assert!(teaches_write_cypher("Run:\n\n    - step\n    MATCH (n) DELETE n\n"));
+        // Inside a list item, code starts four columns past the item's content.
+        assert!(teaches_write_cypher("- Example:\n\n      - CREATE (n:X)\n"));
+        // A nested item is still an item, and text under it is not code.
+        assert!(!teaches_write_cypher(
+            "- Notes:\n  - nested\n\n    Writes such as CREATE are rejected.\n"
+        ));
+    }
+
+    #[test]
+    fn a_heading_at_the_margin_ends_a_list_item() {
+        assert!(teaches_write_cypher("- item text\n# Example\n    CREATE (n:X)\n"));
+        assert!(teaches_write_cypher(
+            "1. item text\n## Example\n    MATCH (n) DELETE n\n"
+        ));
+        assert!(teaches_write_cypher("- item text\n---\n    CREATE (n:X)\n"));
+        // Plain text at the margin still continues the item's paragraph.
+        assert!(!teaches_write_cypher(
+            "- item text\ncontinued\n    Writes such as CREATE are rejected.\n"
         ));
     }
 }
