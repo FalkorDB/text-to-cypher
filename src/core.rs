@@ -468,7 +468,8 @@ const QUERY_START_KEYWORDS: [&str; 9] = [
 /// So a colon later in the reply (an `Explanation:` line after the query, or a colon inside
 /// a string) doesn't move the start past the query.
 ///
-/// Keywords inside `//` and `/* */` comments in the prose are never the start.
+/// Keywords inside `//` and `/* */` comments in the prose are never the start, nor are
+/// keywords inside a string that comes after an unquoted keyword (`return 'MATCH (n)'`).
 fn trim_to_first_cypher_keyword(query: &str) -> &str {
     // Comments before the query are skipped: `// RETURN is a note\nMATCH ...`, `/* scan */ match ...`.
     let trimmed = skip_leading_comments(query);
@@ -481,12 +482,22 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
     let lower = trimmed.to_ascii_lowercase();
     let comments = prose_comment_spans(trimmed);
     let in_comment = |index: usize| comments.iter().any(|span| span.contains(&index));
-    let candidates: Vec<(usize, &str)> = QUERY_START_KEYWORDS
+    let mut candidates: Vec<(usize, &str)> = QUERY_START_KEYWORDS
         .iter()
         .flat_map(|keyword| find_words(&lower, keyword).map(move |index| (index, *keyword)))
         .filter(|&(index, _)| !in_comment(index))
         .filter(|&(index, keyword)| keyword != "load" || is_load_csv(&lower[index..]))
         .collect();
+    // Once a keyword outside quotes has been seen, a keyword inside a string after it belongs to
+    // that query's data (`return 'MATCH (n)' AS result`) and can't be where the query starts.
+    let literals = prose_literal_spans(trimmed);
+    let in_literal = |index: usize| literals.iter().any(|span| span.contains(&index));
+    let first_unquoted = candidates
+        .iter()
+        .map(|&(index, _)| index)
+        .filter(|&index| !in_literal(index))
+        .min();
+    candidates.retain(|&(index, _)| !in_literal(index) || first_unquoted.is_none_or(|first| index < first));
     let introduced_by_colon = |&(index, _): &(usize, &str)| {
         let before = &trimmed[..index];
         before.ends_with(char::is_whitespace) && before.trim_end().ends_with(':')
@@ -549,6 +560,33 @@ fn prose_comment_spans(text: &str) -> Vec<std::ops::Range<usize>> {
         } else {
             i += 1;
         }
+    }
+    spans
+}
+
+/// Byte ranges of the closed `'...'` and `"..."` strings in text that mixes prose and Cypher,
+/// quotes included. A string only opens where a word can't continue, so the apostrophe in
+/// "here's" or "users'" is not one.
+fn prose_literal_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let opens = matches!(bytes[i], b'\'' | b'"')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if opens {
+            let quote = bytes[i];
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != quote {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            if j < bytes.len() {
+                spans.push(i..j + 1);
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
     spans
 }
@@ -1429,6 +1467,23 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("Here's what I'd run:\n// RETURN is only a note\nMATCH (n) RETURN n"),
             "MATCH (n) RETURN n"
+        );
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_ignores_keywords_inside_the_query_strings() {
+        assert_eq!(
+            clean_generated_cypher_response("Here is the query: return 'MATCH (n)' AS result"),
+            "return 'MATCH (n)' AS result"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Try this: return \"CREATE (n)\" AS text"),
+            "return \"CREATE (n)\" AS text"
+        );
+        // An apostrophe inside a word is not a quote, so the query after it is still found.
+        assert_eq!(
+            clean_generated_cypher_response("Use with care, here's: MATCH (n) WHERE n.name = 'Bob' RETURN n"),
+            "MATCH (n) WHERE n.name = 'Bob' RETURN n"
         );
     }
 
