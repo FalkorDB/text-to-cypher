@@ -1189,6 +1189,11 @@ pub async fn list_all_models(
 /// [`list_adapter_models_with_endpoint`] for the provider the endpoint implements (as
 /// `TextToCypherClient::list_all_models` does).
 ///
+/// Without an override this is [`list_all_models`]: each provider's live list merged with the
+/// curated catalog. With an override each provider gets only what the endpoint serves: the
+/// curated catalog is not added, and a provider the endpoint can't list is left out (see
+/// [`list_adapter_models_with_endpoint`]).
+///
 /// # Errors
 ///
 /// This function returns `Ok` with partial results even when individual adapters fail.
