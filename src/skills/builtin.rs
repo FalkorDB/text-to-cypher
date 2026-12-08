@@ -145,13 +145,16 @@ fn markdown_code_teaches_write_cypher(content: &str) -> bool {
         // A list item's marker is not part of its content: `- ```cypher` opens a fence. A marker
         // indented as far as code would be (four columns, or four past the content of the item
         // it sits in) is not a marker: `    1. CREATE ...` is indented code (or paragraph text).
+        // A rule written with spaces (`- - -`, `* * *`) is a rule, not an item.
         let code_column = list_content.map_or(4, |content| content + 4);
-        let item = list_marker_len(trimmed).filter(|_| indent < code_column).map(|len| {
-            let content = &trimmed[len..];
-            let body = content.trim_start_matches([' ', '\t']);
-            let marker_end = columns(&trimmed[..len], indent);
-            (body, columns(&content[..content.len() - body.len()], marker_end))
-        });
+        let item = list_marker_len(trimmed)
+            .filter(|_| indent < code_column && !is_thematic_break(trimmed))
+            .map(|len| {
+                let content = &trimmed[len..];
+                let body = content.trim_start_matches([' ', '\t']);
+                let marker_end = columns(&trimmed[..len], indent);
+                (body, columns(&content[..content.len() - body.len()], marker_end))
+            });
         let (body, body_indent) = item.unwrap_or((trimmed, indent));
         if trimmed.is_empty() {
             // A list item continues across blank lines; a paragraph doesn't.
@@ -192,7 +195,8 @@ fn markdown_code_teaches_write_cypher(content: &str) -> bool {
         } else {
             // Text: a heading, or a setext underline or rule (`===`, `---`), doesn't leave a
             // paragraph open, anything else does.
-            paragraph_open = item.is_some() || !(is_atx_heading(trimmed) || is_underline(trimmed));
+            paragraph_open =
+                item.is_some() || !(is_atx_heading(trimmed) || is_underline(trimmed) || is_thematic_break(trimmed));
         }
         if item.is_some() {
             list_content = Some(body_indent);
@@ -252,9 +256,18 @@ fn strip_block_quote_markers(
 }
 
 /// Whether a line (without its indentation) starts a block that ends an open paragraph instead of
-/// continuing it: a heading, or a rule of three or more `-`.
+/// continuing it: a heading, or a rule.
 fn interrupts_paragraph(trimmed: &str) -> bool {
-    is_atx_heading(trimmed) || (is_underline(trimmed) && trimmed.matches('-').count() >= 3)
+    is_atx_heading(trimmed) || is_thematic_break(trimmed)
+}
+
+/// Whether a line (without its indentation) is a thematic break: three or more `-`, `*` or `_`,
+/// all the same, with only spaces or tabs between them (`---`, `- - -`, `* * *`).
+fn is_thematic_break(trimmed: &str) -> bool {
+    let Some(mark) = trimmed.chars().next().filter(|c| matches!(c, '-' | '*' | '_')) else {
+        return false;
+    };
+    trimmed.chars().all(|c| c == mark || c == ' ' || c == '\t') && trimmed.matches(mark).count() >= 3
 }
 
 /// Whether a line (without its indentation) is a Markdown heading: one to six `#` followed by a
@@ -595,6 +608,19 @@ mod tests {
         // Plain text at the margin still continues the item's paragraph.
         assert!(!teaches_write_cypher(
             "- item text\ncontinued\n    Writes such as CREATE are rejected.\n"
+        ));
+    }
+
+    #[test]
+    fn a_rule_written_with_spaces_is_not_a_list_item() {
+        // `- - -` and `* * *` are rules, not nested list items, so code after them is code.
+        assert!(teaches_write_cypher("Notes.\n\n- - -\n\n    CREATE (n:X)\n"));
+        assert!(teaches_write_cypher("Notes.\n\n* * *\n\n    CREATE (n:X)\n"));
+        assert!(teaches_write_cypher("- item text\n* * *\n    CREATE (n:X)\n"));
+        assert!(teaches_write_cypher("- item text\n_ _ _\n    MATCH (n) DELETE n\n"));
+        // A list item whose text merely starts with a dash is still an item.
+        assert!(!teaches_write_cypher(
+            "- - step one\n\n    Writes such as CREATE are rejected.\n"
         ));
     }
 }
