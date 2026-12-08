@@ -134,18 +134,15 @@ fn escape_line_breaks(text: &str) -> String {
 
 /// Double-quotes a string value for the text format, escaping it with JSON rules.
 ///
-/// Quotes, backslashes, line breaks, other control characters and the Unicode line breaks
-/// (U+0085, U+2028, U+2029) are escaped, so a value
+/// Quotes, backslashes, line breaks, all other control characters (DEL and U+0080 to U+009F
+/// too) and the Unicode line breaks (U+2028, U+2029) are escaped, so a value
 /// can't end its record line early, fake extra numbered rows, or leave quotes unbalanced.
 /// Non-ASCII text is kept as is.
 fn quote_string(value: &str) -> String {
-    // JSON leaves U+0085 (next line), U+2028 and U+2029 (line and paragraph separators) as they
-    // are, but readers that honour Unicode line breaks would still start a new line there.
-    serde_json::Value::from(value)
-        .to_string()
-        .replace('\u{0085}', "\\u0085")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    // JSON only escapes U+0000 to U+001F. DEL, the C1 controls (U+0080 to U+009F, including
+    // U+0085 next line) and U+2028 / U+2029 (line and paragraph separators) are left as they
+    // are, so they are escaped here the same way as in names.
+    escape_line_breaks(&serde_json::Value::from(value).to_string())
 }
 
 /// Converts days since 1970-01-01 to a (year, month, day) civil date.
@@ -801,6 +798,15 @@ mod tests {
         let out = format_falkor_value(&FalkorValue::String("a\u{2028}2. forged\u{2029}b\u{0085}3. x".into()));
         assert_eq!(out, r#""a\u20282. forged\u2029b\u00853. x""#);
         assert!(!out.contains(['\u{2028}', '\u{2029}', '\u{0085}']));
+    }
+
+    #[test]
+    fn string_values_escape_delete_and_c1_controls_like_names() {
+        let value = "a\u{7f}b\u{9b}31mc\u{80}";
+        let out = format_falkor_value(&FalkorValue::String(value.into()));
+        assert_eq!(out, r#""a\u007fb\u009b31mc\u0080""#);
+        assert!(!out.contains(char::is_control));
+        assert_eq!(format_name(value), r"`a\u007fb\u009b31mc\u0080`");
     }
 
     fn emp(
