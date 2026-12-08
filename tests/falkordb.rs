@@ -66,7 +66,11 @@ fn redacted(text: &str) -> String {
     while let Some(scheme) = rest.find("://") {
         let (head, tail) = rest.split_at(scheme + 3);
         out.push_str(head);
-        let authority_end = tail.find(['/', ' ', '\'', '"']).unwrap_or(tail.len());
+        // Up to the end of the URL, not the first `/`: a password may contain `/`. Hiding a little
+        // too much when a later part of the URL has an `@` is fine.
+        let authority_end = tail
+            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"')
+            .unwrap_or(tail.len());
         match tail[..authority_end].rfind('@') {
             Some(at) => {
                 out.push_str("***");
@@ -84,6 +88,7 @@ fn credentials_are_hidden_in_failure_messages() {
     assert_eq!(redacted("falkor://127.0.0.1:6379"), "falkor://127.0.0.1:6379");
     assert_eq!(redacted("falkor://user:secret@db:6379"), "falkor://***@db:6379");
     assert_eq!(redacted("falkor://:secret@db:6379/x"), "falkor://***@db:6379/x");
+    assert_eq!(redacted("falkor://u:a/b+c=@db:6379"), "falkor://***@db:6379");
     assert_eq!(
         redacted("can't reach rediss://a:b@h:1 or falkor://c@d:2"),
         "can't reach rediss://***@h:1 or falkor://***@d:2"
