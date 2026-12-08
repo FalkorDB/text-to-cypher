@@ -141,9 +141,9 @@ cargo run --example list_client_models --no-default-features
 > returned if the endpoint can't be reached.
 > The provider comes from the model name: a `provider::` prefix, one of the single-colon prefixes
 > `openai:`, `anthropic:`, `gemini:`, `groq:`, `cohere:`, `deepseek:`, `xai:` or `ollama:`,
-> or a well-known name such as `gpt-4o` or `claude-…`. Any other name, such as
+> or a name genai recognises as a provider's model, such as `gpt-4o` or `claude-…`. Any other name, such as
 > `qwen2.5-7b` or the Ollama tag `mistral:7b`, is listed and used with Ollama's protocol. A
-> local model named after one of those providers, such as `deepseek:latest`, needs an
+> local model named after one of the cloud providers, such as `deepseek:latest`, needs an
 > `ollama:` prefix (`ollama:deepseek:latest`). On a server
 > that only speaks the OpenAI protocol, such as LM Studio or vLLM, `list_all_models` then
 > returns an error that suggests the prefix, so name the model `openai::<model>` there.
