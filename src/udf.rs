@@ -282,17 +282,88 @@ impl UdfCatalog {
 /// `FalkorDB` accepts names that are not plain identifiers (`lib-x`, `my lib`, `Ünï`); those must
 /// be backtick-quoted to be called, so they are listed that way, otherwise the model writes
 /// `lib-x.f()`, which parses as `lib - x.f()`. Dotted names made of plain identifiers
-/// (`a.b`) are called unquoted and stay as they are, unless a part is a word that `FalkorDB`
-/// reads as an expression keyword (`all.f()`, `null.f()` don't parse); quoting always works.
-/// Names that are empty or contain control characters (a newline, say) can't be shown on one
-/// prompt line and still match, and `FalkorDB` has no way to write a backtick inside a quoted
-/// name, so all of these are skipped rather than listed under a name that can't be called.
+/// (`a.b`) are called unquoted and stay as they are, unless a part is a Cypher reserved word:
+/// some don't parse unquoted (`true.f()`, `null.f()`), and quoting always works. Names that are
+/// empty or contain control characters or line/paragraph separators (a newline, say) can't be
+/// shown on one prompt line and still match, and `FalkorDB` has no way to write a backtick inside
+/// a quoted name (doubling it is a syntax error), so all of these are skipped rather than listed
+/// under a name that can't be called.
 fn callable_name(name: &str) -> Option<String> {
-    // Checked against FalkorDB: as a library name each of these fails unquoted and works quoted.
+    // The openCypher reserved words, plus the words `FalkorDB` reads specially in expressions.
     const KEYWORDS: &[&str] = &[
-        "all", "any", "case", "distinct", "false", "none", "not", "null", "single", "true",
+        "add",
+        "all",
+        "allshortestpaths",
+        "and",
+        "any",
+        "as",
+        "asc",
+        "ascending",
+        "by",
+        "call",
+        "case",
+        "constraint",
+        "contains",
+        "count",
+        "create",
+        "csv",
+        "delete",
+        "desc",
+        "descending",
+        "detach",
+        "distinct",
+        "do",
+        "drop",
+        "else",
+        "end",
+        "ends",
+        "exists",
+        "false",
+        "fieldterminator",
+        "for",
+        "foreach",
+        "from",
+        "headers",
+        "in",
+        "index",
+        "is",
+        "limit",
+        "load",
+        "mandatory",
+        "match",
+        "merge",
+        "none",
+        "not",
+        "null",
+        "of",
+        "on",
+        "optional",
+        "or",
+        "order",
+        "reduce",
+        "remove",
+        "require",
+        "return",
+        "scalar",
+        "set",
+        "shortestpath",
+        "single",
+        "skip",
+        "starts",
+        "then",
+        "true",
+        "union",
+        "unique",
+        "unwind",
+        "using",
+        "when",
+        "where",
+        "with",
+        "xor",
+        "yield",
     ];
-    if name.is_empty() || name.chars().any(char::is_control) || name.contains('`') {
+    let breaks_line = |c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}';
+    if name.is_empty() || name.chars().any(breaks_line) || name.contains('`') {
         return None;
     }
     let is_plain_identifier = |part: &str| {
@@ -313,10 +384,30 @@ fn callable_name(name: &str) -> Option<String> {
 fn warn_skipped_once(description: &str) {
     static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::LazyLock::new(Default::default);
-    let first_time = WARNED.lock().map_or(true, |mut warned| warned.insert(description.to_string()));
+    let first_time = WARNED
+        .lock()
+        .map_or(true, |mut warned| remember_warning(&mut warned, description));
     if first_time {
         tracing::warn!("{description}");
     }
+}
+
+/// How many skipped names are remembered. Names come from the database, so there may be any
+/// number of them; past this many the memory starts over, and a name may be logged again.
+const WARNED_LIMIT: usize = 256;
+
+/// Records `description` in `warned` and returns whether it is new there.
+fn remember_warning(
+    warned: &mut std::collections::HashSet<String>,
+    description: &str,
+) -> bool {
+    if warned.contains(description) {
+        return false;
+    }
+    if warned.len() >= WARNED_LIMIT {
+        warned.clear();
+    }
+    warned.insert(description.to_string())
 }
 
 /// Normalize a UDF-supplied string into a single prompt-safe line.
@@ -559,14 +650,14 @@ mod tests {
                     description: None,
                 },
                 UdfFunction {
-                    name: "Desc".to_string(),
+                    name: "Describe".to_string(),
                     signature_hint: None,
                     description: Some("does a thing".to_string()),
                 },
             ],
         }]);
         let rendered = catalog.render();
-        assert!(rendered.contains("- lib.Desc — does a thing"));
+        assert!(rendered.contains("- lib.Describe — does a thing"));
         assert!(rendered.contains("- lib.Sig (x, y)"));
         // When a signature is present the "signatures unknown" guardrail is omitted.
         assert!(!rendered.contains("Signatures are not provided"));
@@ -678,6 +769,14 @@ mod tests {
     }
 
     #[test]
+    fn reserved_words_are_backtick_quoted() {
+        for word in ["MATCH", "return", "And", "where", "with", "create", "yield", "call"] {
+            assert!(render_one(word, "f").contains(&format!("\n- `{word}`.f")), "{word}");
+            assert!(render_one("lib", word).contains(&format!("\n- lib.`{word}`")), "{word}");
+        }
+    }
+
+    #[test]
     fn plain_and_dotted_names_stay_unquoted() {
         assert!(render_one("geo", "distance").contains("\n- geo.distance"));
         assert!(render_one("a.b", "f").contains("\n- a.b.f"));
@@ -691,6 +790,24 @@ mod tests {
             !rendered.contains("my fn") && !rendered.contains("my\nfn"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn names_with_a_line_or_paragraph_separator_are_left_out() {
+        assert_eq!(render_one("lib", "a\u{2028}b"), "");
+        assert_eq!(render_one("a\u{2029}b", "f"), "");
+    }
+
+    #[test]
+    fn the_skipped_name_log_stays_bounded() {
+        let mut warned = std::collections::HashSet::new();
+        for i in 0..WARNED_LIMIT * 3 {
+            assert!(remember_warning(&mut warned, &format!("name {i}")));
+            assert!(warned.len() <= WARNED_LIMIT);
+        }
+        // A name seen just now is still remembered, so it is not logged again.
+        let last = format!("name {}", WARNED_LIMIT * 3 - 1);
+        assert!(!remember_warning(&mut warned, &last));
     }
 
     #[test]
