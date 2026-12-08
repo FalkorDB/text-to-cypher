@@ -490,7 +490,7 @@ fn trim_to_first_cypher_keyword(query: &str) -> &str {
         .collect();
     // Once a keyword outside quotes has been seen, a keyword inside a string after it belongs to
     // that query's data (`return 'MATCH (n)' AS result`) and can't be where the query starts.
-    let literals = prose_literal_spans(trimmed);
+    let literals = prose_literal_spans(trimmed, &comments);
     let in_literal = |index: usize| literals.iter().any(|span| span.contains(&index));
     let first_unquoted = candidates
         .iter()
@@ -566,12 +566,19 @@ fn prose_comment_spans(text: &str) -> Vec<std::ops::Range<usize>> {
 
 /// Byte ranges of the closed `'...'` and `"..."` strings in text that mixes prose and Cypher,
 /// quotes included. A string only opens where a word can't continue, so the apostrophe in
-/// "here's" or "users'" is not one.
-fn prose_literal_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+/// "here's" or "users'" is not one, and never inside one of the `comments`.
+fn prose_literal_spans(
+    text: &str,
+    comments: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        if let Some(comment) = comments.iter().find(|span| span.contains(&i)) {
+            i = comment.end;
+            continue;
+        }
         let opens = matches!(bytes[i], b'\'' | b'"')
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
         if opens {
@@ -1484,6 +1491,13 @@ mod tests {
         assert_eq!(
             clean_generated_cypher_response("Use with care, here's: MATCH (n) WHERE n.name = 'Bob' RETURN n"),
             "MATCH (n) WHERE n.name = 'Bob' RETURN n"
+        );
+        // A quote inside a prose comment doesn't open a string that hides the query.
+        assert_eq!(
+            clean_generated_cypher_response(
+                "Here it is, with a filter. // note \"the name\nMATCH (n) WHERE n.name = \"Bob\" RETURN n"
+            ),
+            "MATCH (n) WHERE n.name = \"Bob\" RETURN n"
         );
     }
 
