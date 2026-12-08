@@ -41,19 +41,53 @@ async fn client() -> FalkorAsyncClient {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         // Bounded, so a server that accepts the connection but never replies can't hang the test.
-        let error = match tokio::time::timeout(Duration::from_secs(5), try_connect()).await {
+        let error = match tokio::time::timeout(left.min(Duration::from_secs(5)), try_connect()).await {
             Ok(Ok(client)) => return client,
             Ok(Err(error)) => error,
-            Err(_) => "no reply within 5 seconds".to_string(),
+            Err(_) => "no reply".to_string(),
         };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "FalkorDB at {} did not answer within 30 seconds: {error}",
-            connection()
+            !left.is_zero(),
+            "FalkorDB at {} did not answer within 30 seconds: {}",
+            redacted(&connection()),
+            redacted(&error)
         );
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(left.min(Duration::from_millis(500))).await;
     }
+}
+
+/// `text` with any `user:password@` in a URL hidden, so a failure never prints credentials.
+fn redacted(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        let (head, tail) = rest.split_at(scheme + 3);
+        out.push_str(head);
+        let authority_end = tail.find(['/', ' ', '\'', '"']).unwrap_or(tail.len());
+        match tail[..authority_end].rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                rest = &tail[at..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn credentials_are_hidden_in_failure_messages() {
+    assert_eq!(redacted("falkor://127.0.0.1:6379"), "falkor://127.0.0.1:6379");
+    assert_eq!(redacted("falkor://user:secret@db:6379"), "falkor://***@db:6379");
+    assert_eq!(redacted("falkor://:secret@db:6379/x"), "falkor://***@db:6379/x");
+    assert_eq!(
+        redacted("can't reach rediss://a:b@h:1 or falkor://c@d:2"),
+        "can't reach rediss://***@h:1 or falkor://***@d:2"
+    );
 }
 
 /// A suffix unique to this test run. The process id alone is not enough: test runs in separate
