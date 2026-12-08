@@ -594,9 +594,13 @@ pub fn create_genai_client_with_endpoint(
 const GENAI_CLIENT_BUILD_FAILED: &str = "failed to build the GenAI HTTP client";
 
 /// Providers whose single-colon model names (`openai:gpt-4o-mini`) are rewritten to genai's
-/// `provider::model` form: the cloud providers, whose names never start an Ollama model tag,
-/// plus `ollama:` itself as an explicit namespace. Other names before a single colon are
-/// Ollama tags, such as `mistral:7b` or `qwen2.5:7b`, and stay as they are.
+/// `provider::model` form: the cloud providers, plus `ollama:` itself as an explicit
+/// namespace. Other names before a single colon are Ollama tags, such as `mistral:7b` or
+/// `qwen2.5:7b`, and stay as they are.
+///
+/// A local Ollama model whose name is one of these providers, such as `deepseek:latest` or
+/// `groq:latest`, is therefore sent to that cloud provider. Prefix it with `ollama:` to use
+/// the local model: `ollama:deepseek:latest` (or `ollama::deepseek:latest`).
 const SINGLE_COLON_PROVIDERS: [&str; 8] =
     ["openai", "anthropic", "gemini", "groq", "cohere", "deepseek", "xai", "ollama"];
 
