@@ -2,7 +2,9 @@
 #![allow(clippy::needless_for_each)]
 
 use crate::usage::TokenUsage;
-use ::text_to_cypher::core::{clean_generated_cypher_response, create_genai_client_with_endpoint, discover_udfs};
+use ::text_to_cypher::core::{
+    clean_generated_cypher_response, create_genai_client_with_endpoint, discover_udfs, normalize_model_name,
+};
 use ::text_to_cypher::skills::{self, SkillCatalog, SkillProfile};
 use ::text_to_cypher::udf::UdfError;
 use actix_multipart::Multipart;
@@ -985,6 +987,7 @@ async fn text_to_cypher(req: actix_web::web::Json<TextToCypherRequest>) -> Resul
     if request.model.is_none() {
         request.model.clone_from(&config.default_model);
     }
+    request.model = request.model.as_deref().map(normalize_model_name);
 
     if request.key.is_none() {
         request.key.clone_from(&config.default_key);
