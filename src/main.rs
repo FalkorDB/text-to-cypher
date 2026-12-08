@@ -207,6 +207,19 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+/// Reads a path from an environment variable, unset when it is empty or only whitespace.
+///
+/// Unlike [`non_empty_env`], a path is kept exactly as given: spaces at its ends can be part
+/// of a real directory name.
+fn non_blank_path_env(name: &str) -> Option<String> {
+    non_blank(std::env::var(name).ok())
+}
+
+/// `value` unchanged, unless it is empty or only whitespace.
+fn non_blank(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
 impl AppConfig {
     fn load() -> Self {
         // Load .env file if it exists, but don't fail if it doesn't
@@ -237,7 +250,7 @@ impl AppConfig {
         // External skills are filtered to the read-only profile so the read-only contract holds for the
         // operator override too, not just the built-in set.
         let builtin = SkillCatalog::builtin();
-        let skill_catalog = match non_empty_env("SKILLS_DIR") {
+        let skill_catalog = match non_blank_path_env("SKILLS_DIR") {
             Some(dir) => {
                 let path = std::path::Path::new(&dir);
                 match SkillCatalog::from_directory(path) {
@@ -1951,7 +1964,7 @@ async fn get_import_folder(
     client: &falkordb::FalkorAsyncClient
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     // First check if IMPORT_FOLDER environment variable is defined
-    if let Some(env_import_folder) = non_empty_env("IMPORT_FOLDER") {
+    if let Some(env_import_folder) = non_blank_path_env("IMPORT_FOLDER") {
         tracing::info!("IMPORT_FOLDER found in environment variable");
         tracing::info!("Using IMPORT_FOLDER from environment: {}", env_import_folder);
         return Ok(env_import_folder);
@@ -2859,6 +2872,17 @@ mod tests {
         assert_eq!(
             non_empty(Some(" openai:gpt-4o \n".to_string())).as_deref(),
             Some("openai:gpt-4o")
+        );
+    }
+
+    #[test]
+    fn blank_paths_count_as_unset_and_others_are_kept_as_given() {
+        assert_eq!(non_blank(None), None);
+        assert_eq!(non_blank(Some(String::new())), None);
+        assert_eq!(non_blank(Some(" \n".to_string())), None);
+        assert_eq!(
+            non_blank(Some("/data/import ".to_string())).as_deref(),
+            Some("/data/import ")
         );
     }
 }
