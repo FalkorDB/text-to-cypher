@@ -2183,7 +2183,9 @@ async fn main() -> std::io::Result<()> {
     let mcp_handle = if config.should_start_mcp_server() {
         Some(tokio::spawn(async move {
             match run_mcp_server(mcp_port, rest_port).await {
-                // Also the normal path on shutdown (Ctrl-C, SIGTERM), so not a warning.
+                // Only reached on Ctrl-C or SIGTERM: the MCP SDK installs its own handler for
+                // them and stops the server. Not a failure, so not a warning. It may not be
+                // logged at all: when the HTTP server stops first, this task is aborted below.
                 Ok(()) => tracing::info!("MCP server on port {mcp_port} stopped"),
                 Err(e) => {
                     tracing::error!(
