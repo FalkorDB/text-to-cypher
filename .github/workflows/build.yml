@@ -36,6 +36,17 @@ jobs:
   # CI job - runs on every push/PR to master
   ci:
     runs-on: ubuntu-latest
+    services:
+      # For the tests that need a live database (`cargo test -- --ignored path_results`).
+      falkordb:
+        image: falkordb/falkordb:v4.22.6
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,6 +76,11 @@ jobs:
 
       - name: Run tests
         run: cargo test
+
+      - name: Run FalkorDB integration tests
+        env:
+          FALKORDB_TEST_URL: falkor://127.0.0.1:6379
+        run: cargo test -- --ignored path_results
 
       - name: Build
         run: cargo build --release
@@ -342,7 +358,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: ${{ steps.tag.outputs.release_name }}

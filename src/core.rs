@@ -179,10 +179,8 @@ pub async fn generate_cypher_query_with_context_and_usage(
         create_cypher_query_chat_request_with_skills(chat_request, schema, skill_catalog, udfs, use_tools);
 
     // Register the read_skill tool if supported
-    if use_tools {
-        if let Some(catalog) = skill_catalog {
-            genai_chat_request = genai_chat_request.append_tool(catalog.tool_definition());
-        }
+    if use_tools && let Some(catalog) = skill_catalog {
+        genai_chat_request = genai_chat_request.append_tool(catalog.tool_definition());
     }
 
     for _round in 0..skills::MAX_TOOL_ROUNDS {
@@ -257,6 +255,8 @@ pub fn clean_generated_cypher_response(response: &str) -> String {
 
     query = strip_known_prefixes(query);
     query = strip_surrounding_quotes(query);
+    // Before the header check, so `/* note */ x=1 MATCH ...` still gets its `CYPHER` prefix.
+    query = skip_leading_comments(query);
 
     let normalized = normalize_parameter_header(query);
     let mut query = normalized.as_ref();
@@ -265,7 +265,75 @@ pub fn clean_generated_cypher_response(response: &str) -> String {
     query = strip_explanation_suffix(query);
     query = strip_surrounding_quotes(query);
 
-    query.replace('\n', " ").replace("```", "").trim().to_string()
+    flatten_to_single_line(query).replace("```", "").trim().to_string()
+}
+
+/// What a byte of a Cypher query belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// Executable Cypher.
+    Code,
+    /// A string literal or a backtick-quoted name, quotes included.
+    Literal,
+    /// A `// ...` comment, up to (not including) the line break.
+    LineComment,
+    /// A `/* ... */` comment, delimiters included.
+    BlockComment,
+}
+
+/// Labels every byte of `query` with the [`Region`] it belongs to.
+fn regions(query: &str) -> Vec<Region> {
+    let bytes = query.as_bytes();
+    let mut out = vec![Region::Code; bytes.len()];
+    let mut i = 0;
+    while i < bytes.len() {
+        let (region, end) = match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += if bytes[j] == b'\\' && quote != b'`' { 2 } else { 1 };
+                }
+                (Region::Literal, (j + 1).min(bytes.len()))
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => (
+                Region::LineComment,
+                query[i..].find('\n').map_or(bytes.len(), |offset| i + offset),
+            ),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => (
+                Region::BlockComment,
+                query[i + 2..].find("*/").map_or(bytes.len(), |offset| i + 2 + offset + 2),
+            ),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out[i..end].fill(region);
+        i = end;
+    }
+    out
+}
+
+/// Joins a multi-line query into one line without changing what it does.
+///
+/// Line breaks in code and block comments become spaces. `//` comments are dropped:
+/// once the lines are joined, a comment at the end of one line would otherwise turn every
+/// following line into comment text. String literals, line breaks included, are kept as is.
+fn flatten_to_single_line(query: &str) -> String {
+    let regions = regions(query);
+    let mut out = String::with_capacity(query.len());
+    for (index, c) in query.char_indices() {
+        match regions[index] {
+            Region::LineComment => {}
+            Region::Code | Region::BlockComment if c.is_whitespace() => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            Region::Literal | Region::Code | Region::BlockComment => out.push(c),
+        }
+    }
+    out
 }
 
 /// Matches a leading `FalkorDB` parameter header: an optional `CYPHER` keyword followed by
@@ -274,7 +342,7 @@ fn param_header_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)^\s*(?:cypher\s+)?((?:[a-z_][a-z0-9_]*\s*=\s*(?:'[^']*'|"[^"]*"|\[[^\]]*\]|\{[^}]*\}|\([^)]*\)|[^\s,]+)\s*,?\s*)+)(match|optional|call|return|with|unwind|create|merge)\b"#,
+            r#"(?is)^\s*(?:cypher\s+)?((?:[a-z_][a-z0-9_]*\s*=\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\[[^\]]*\]|\{[^}]*\}|\([^)]*\)|[^\s,]+)\s*,?\s*)+)(match|optional|call|return|with|unwind|create|merge|load\s+csv)\b"#,
         )
         .expect("valid param header regex")
     })
@@ -297,10 +365,14 @@ fn normalize_parameter_header(query: &str) -> Cow<'_, str> {
 /// collapsing runs of whitespace outside quotes.
 fn strip_top_level_commas(pairs: &str) -> String {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut depth = 0_i32;
     let mut out = String::with_capacity(pairs.len());
     for mut c in pairs.chars() {
         match quote {
+            // Inside a quoted value a backslash escapes the next character (`'it\'s'`).
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
             Some(q) if c == q => quote = None,
             Some(_) => {}
             None => match c {
@@ -325,7 +397,18 @@ fn strip_top_level_commas(pairs: &str) -> String {
 fn extract_fenced_block(response: &str) -> Option<&str> {
     let start = response.find("```")?;
     let after_opening_fence = &response[start + 3..];
-    let content_start = after_opening_fence.find('\n').map_or(0, |newline| newline + 1);
+    // The rest of the opening line is a language tag (```cypher) only if it is a single word
+    // that isn't a Cypher keyword; otherwise the query starts right after the backticks.
+    let first_line_end = after_opening_fence.find('\n');
+    let first_line = after_opening_fence[..first_line_end.unwrap_or(after_opening_fence.len())].trim();
+    let is_language_tag = first_line
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'))
+        && !starts_with_cypher_keyword(first_line);
+    let content_start = match first_line_end {
+        Some(newline) if is_language_tag => newline + 1,
+        _ => 0,
+    };
     let content = &after_opening_fence[content_start..];
     let end = content.find("```").unwrap_or(content.len());
     Some(&content[..end])
@@ -364,32 +447,224 @@ fn strip_surrounding_quotes(mut query: &str) -> &str {
     }
 }
 
+/// Clause keywords a generated query can start with. `LOAD` only counts as `LOAD CSV`.
+const QUERY_START_KEYWORDS: [&str; 9] = [
+    "match", "optional", "call", "return", "with", "unwind", "create", "merge", "load",
+];
+
+/// Drops prose the model wrote before the query (`Here is the query: MATCH ...`).
+///
+/// Clause keywords are also ordinary English words ("return every person", "with a
+/// filter"), so the start is chosen in this order:
+/// 1. the earliest keyword that is clearly a clause: followed by clause syntax (`match (`),
+///    or written in upper case and either starting a line or introduced by a colon
+///    (`... the query: MATCH`), even when a keyword appears earlier in the prose (`The RETURN
+///    clause is used in the query: MATCH ...`);
+/// 2. otherwise the earliest keyword that looks like a clause: written in upper case, or
+///    starting a line (also right after a comment);
+/// 3. otherwise the earliest keyword introduced by a colon (`here it is: return 1`);
+/// 4. otherwise the earliest keyword, as before.
+///
+/// So a colon later in the reply (an `Explanation:` line after the query, or a colon inside
+/// a string) doesn't move the start past the query.
+///
+/// Keywords inside `//` and `/* */` comments in the prose are never the start, nor are
+/// keywords inside a string that comes after an unquoted keyword (`return 'MATCH (n)'`).
 fn trim_to_first_cypher_keyword(query: &str) -> &str {
-    let trimmed = query.trim_start();
+    // Comments before the query are skipped: `// RETURN is a note\nMATCH ...`, `/* scan */ match ...`.
+    let trimmed = skip_leading_comments(query);
     if starts_with_cypher_keyword(trimmed) || param_header_regex().is_match(trimmed) {
         return trimmed;
     }
 
+    // Prose isn't tokenised as Cypher: an apostrophe in "Here's the query:" is not a string
+    // delimiter. Only comments are recognised, and only where a comment can start in prose.
     let lower = trimmed.to_ascii_lowercase();
-    ["match", "optional", "call", "return", "with", "unwind", "create", "merge"]
+    let comments = prose_comment_spans(trimmed);
+    let in_comment = |index: usize| comments.iter().any(|span| span.contains(&index));
+    let mut candidates: Vec<(usize, &str)> = QUERY_START_KEYWORDS
         .iter()
-        .filter_map(|keyword| find_word(&lower, keyword))
-        .min()
+        .flat_map(|keyword| find_words(&lower, keyword).map(move |index| (index, *keyword)))
+        .filter(|&(index, _)| !in_comment(index))
+        .filter(|&(index, keyword)| keyword != "load" || is_load_csv(&lower[index..]))
+        .collect();
+    // Once a keyword outside quotes has been seen, a keyword inside a string after it belongs to
+    // that query's data (`return 'MATCH (n)' AS result`) and can't be where the query starts.
+    let literals = prose_literal_spans(trimmed, &comments);
+    let in_literal = |index: usize| literals.iter().any(|span| span.contains(&index));
+    let first_unquoted = candidates
+        .iter()
+        .map(|&(index, _)| index)
+        .filter(|&index| !in_literal(index))
+        .min();
+    candidates.retain(|&(index, _)| !in_literal(index) || first_unquoted.is_none_or(|first| index < first));
+    let introduced_by_colon = |&(index, _): &(usize, &str)| {
+        let before = &trimmed[..index];
+        before.ends_with(char::is_whitespace) && before.trim_end().ends_with(':')
+    };
+    let written_like_cypher = |&(index, keyword): &(usize, &str)| {
+        trimmed[index..index + keyword.len()]
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase())
+            || followed_by_clause_syntax(keyword, &lower[index + keyword.len()..])
+    };
+    let at_line_start = |&(index, _): &(usize, &str)| {
+        let before = trimmed[..index].trim_end_matches([' ', '\t']);
+        before.is_empty() || before.ends_with('\n') || before.ends_with("*/")
+    };
+    let looks_like_clause = |candidate: &(usize, &str)| written_like_cypher(candidate) || at_line_start(candidate);
+    let earliest = |filter: &dyn Fn(&(usize, &str)) -> bool| {
+        candidates
+            .iter()
+            .filter(|candidate| filter(candidate))
+            .map(|&(index, _)| index)
+            .min()
+    };
+
+    // The earliest keyword that clearly starts a clause wins: one followed by clause syntax
+    // (`MATCH (`), one written like Cypher at the start of a line, or one written like Cypher
+    // right after a colon ("Query: MATCH ..."). Keywords that only look like a clause in
+    // English come after, so neither an "Explanation: MATCH finds ..." after the query nor a
+    // "Tip: Match ..." inside a string can take the place of a query that starts earlier.
+    let clearly_a_clause = |candidate: &(usize, &str)| {
+        let (index, keyword) = *candidate;
+        followed_by_clause_syntax(keyword, &lower[index + keyword.len()..])
+            || (written_like_cypher(candidate) && (at_line_start(candidate) || introduced_by_colon(candidate)))
+    };
+    earliest(&clearly_a_clause)
+        .or_else(|| earliest(&looks_like_clause))
+        .or_else(|| earliest(&introduced_by_colon))
+        .or_else(|| earliest(&|_| true))
         .map_or(trimmed, |index| &trimmed[index..])
+}
+
+/// Byte ranges of the `//` and `/* */` comments in text that mixes prose and Cypher. A comment
+/// only starts at the beginning of the text or after whitespace, so `http://` in prose is not
+/// one; quotes are not tracked, since prose apostrophes aren't string delimiters.
+fn prose_comment_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let can_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        let end = match (bytes[i], bytes[i + 1]) {
+            (b'/', b'/') if can_start => Some(text[i..].find('\n').map_or(bytes.len(), |offset| i + offset)),
+            (b'/', b'*') if can_start => {
+                Some(text[i + 2..].find("*/").map_or(bytes.len(), |offset| i + 2 + offset + 2))
+            }
+            _ => None,
+        };
+        if let Some(end) = end {
+            spans.push(i..end);
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// Byte ranges of the closed `'...'` and `"..."` strings in text that mixes prose and Cypher,
+/// quotes included. A string only opens where a word can't continue, so the apostrophe in
+/// "here's" or "users'" is not one, and never inside one of the `comments`.
+fn prose_literal_spans(
+    text: &str,
+    comments: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(comment) = comments.iter().find(|span| span.contains(&i)) {
+            i = comment.end;
+            continue;
+        }
+        let opens = matches!(bytes[i], b'\'' | b'"')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if opens {
+            let quote = bytes[i];
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != quote {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            if j < bytes.len() {
+                spans.push(i..j + 1);
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Whether `rest` (lower-cased, right after `keyword`) continues the way that clause does in
+/// Cypher: `match (`, `optional match`, `create (`, `merge (`, `unwind [` / `unwind $`, or
+/// `call db.labels(` / `call {`. `return` and `with` are left out: what follows them in Cypher
+/// (`return n`) looks like English too.
+fn followed_by_clause_syntax(
+    keyword: &str,
+    rest: &str,
+) -> bool {
+    let rest = rest.trim_start();
+    match keyword {
+        "match" | "create" | "merge" => rest.starts_with('('),
+        "optional" => rest.strip_prefix("match").is_some_and(|after| is_word_boundary(after, 0)),
+        "unwind" => rest.starts_with(['[', '$']),
+        "call" => {
+            let name_len = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+                .count();
+            rest.starts_with('{') || (rest[..name_len].contains('.') && rest[name_len..].trim_start().starts_with('('))
+        }
+        _ => false,
+    }
+}
+
+/// `query` without the whitespace and `//` / `/* */` comments it starts with.
+fn skip_leading_comments(query: &str) -> &str {
+    let mut rest = query.trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.find('\n').map_or("", |newline| &comment[newline + 1..]).trim_start();
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            let Some(end) = comment.find("*/") else {
+                return rest;
+            };
+            rest = comment[end + 2..].trim_start();
+        } else {
+            return rest;
+        }
+    }
 }
 
 fn starts_with_cypher_keyword(query: &str) -> bool {
     let lower = query.to_ascii_lowercase();
-    ["match", "optional", "call", "return", "with", "unwind", "create", "merge"]
-        .iter()
-        .any(|keyword| lower.starts_with(keyword) && is_word_boundary(&lower, keyword.len()))
+    QUERY_START_KEYWORDS.iter().any(|keyword| {
+        lower.starts_with(keyword)
+            && is_word_boundary(&lower, keyword.len())
+            && (*keyword != "load" || is_load_csv(&lower))
+    })
 }
 
-fn find_word(
-    haystack: &str,
-    needle: &str,
-) -> Option<usize> {
-    haystack.match_indices(needle).find_map(|(index, _)| {
+/// Whether `lower` (lower-cased) starts with the clause `load csv` (not `load csvs`).
+fn is_load_csv(lower: &str) -> bool {
+    lower.strip_prefix("load").is_some_and(|rest| {
+        rest.starts_with(char::is_whitespace)
+            && rest
+                .trim_start()
+                .strip_prefix("csv")
+                .is_some_and(|after| is_word_boundary(after, 0))
+    })
+}
+
+/// Byte offsets of every whole-word occurrence of `needle` in `haystack`.
+fn find_words<'a>(
+    haystack: &'a str,
+    needle: &'a str,
+) -> impl Iterator<Item = usize> + 'a {
+    haystack.match_indices(needle).filter_map(move |(index, _)| {
         let before_is_boundary = index == 0 || is_word_boundary(haystack, index - 1);
         let after_is_boundary = is_word_boundary(haystack, index + needle.len());
         (before_is_boundary && after_is_boundary).then_some(index)
@@ -406,26 +681,41 @@ fn is_word_boundary(
         .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
 }
 
+/// Cuts an explanation the model appended after the query (`... RETURN n Note: ...`).
+///
+/// A marker only counts in executable code at nesting depth 0: the same words are legal
+/// inside the query, as a map key (`{note: 'vip'}`) or inside a string (`'Release Note: v2'`).
 fn strip_explanation_suffix(query: &str) -> &str {
-    [
-        "\nExplanation:",
-        "\nNote:",
-        "\nRationale:",
-        " Explanation:",
-        " Note:",
-        " Rationale:",
-    ]
-    .iter()
-    .filter_map(|marker| find_case_insensitive(query, marker))
-    .min()
-    .map_or(query, |index| &query[..index])
-}
+    let lower = query.to_ascii_lowercase();
+    let regions = regions(query);
+    let mut depth_before = Vec::with_capacity(query.len());
+    let mut depth = 0_i32;
+    for (byte, region) in query.bytes().zip(&regions) {
+        depth_before.push(depth);
+        if *region == Region::Code {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
 
-fn find_case_insensitive(
-    haystack: &str,
-    needle: &str,
-) -> Option<usize> {
-    haystack.to_ascii_lowercase().find(&needle.to_ascii_lowercase())
+    ["explanation:", "note:", "rationale:"]
+        .iter()
+        .flat_map(|marker| lower.match_indices(marker).map(|(index, _)| index))
+        .filter(|&index| {
+            // An explanation reads "Note: text"; with no space after the colon the same word is a
+            // label predicate (`WHERE note:Person`), which is part of the query.
+            let after_colon = lower[index..].find(':').map_or(index, |colon| index + colon + 1);
+            index > 0
+                && matches!(query.as_bytes()[index - 1], b' ' | b'\n' | b'\t' | b'\r')
+                && query.as_bytes().get(after_colon).is_none_or(u8::is_ascii_whitespace)
+                && regions[index] == Region::Code
+                && depth_before[index] <= 0
+        })
+        .min()
+        .map_or(query, |index| &query[..index - 1])
 }
 
 /// Executes a Cypher query against the graph database
@@ -1034,6 +1324,55 @@ mod tests {
         assert_eq!(query, "MATCH (n) RETURN count(n)");
     }
 
+    /// Run with `cargo test -- --ignored path_results`. Uses `FALKORDB_TEST_URL`
+    /// (default `falkor://127.0.0.1:6379`).
+    #[tokio::test]
+    #[ignore = "Requires a running FalkorDB"]
+    async fn path_results_are_formatted_instead_of_unparseable() {
+        let connection = std::env::var("FALKORDB_TEST_URL").unwrap_or_else(|_| "falkor://127.0.0.1:6379".to_string());
+        // A graph name of its own, so running the test never touches an existing graph.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let graph = format!("t2c_path_results_test_{}_{nanos}", std::process::id());
+        execute_cypher_query(
+            "CREATE (:Emp {n: 'boss'})-[:MANAGES]->(:Emp {n: 'dev'})",
+            &graph,
+            &connection,
+            false,
+        )
+        .await
+        .expect("seed the test graph");
+
+        let result = execute_cypher_query(
+            "MATCH p = (:Emp)-[:MANAGES]->(:Emp) RETURN p",
+            &graph,
+            &connection,
+            true,
+        )
+        .await;
+        let reversed = execute_cypher_query(
+            "MATCH p = (:Emp {n: 'dev'})<-[:MANAGES]-(:Emp) RETURN p",
+            &graph,
+            &connection,
+            true,
+        )
+        .await;
+
+        let info: FalkorConnectionInfo = connection.as_str().try_into().expect("connection info");
+        let client = build_falkordb_async_client(info).await.expect("client");
+        client.select_graph(&graph).delete().await.expect("delete the test graph");
+
+        let result = result.expect("path query");
+        assert!(!result.contains("unparseable"), "{result}");
+        assert_eq!(result, r#"(:Emp {n: "boss"})-[:MANAGES]->(:Emp {n: "dev"})"#);
+        assert_eq!(
+            reversed.expect("reversed path query"),
+            r#"(:Emp {n: "dev"})<-[:MANAGES]-(:Emp {n: "boss"})"#
+        );
+    }
+
     #[tokio::test]
     #[ignore = "Requires valid API key"]
     async fn test_list_adapter_models_openai() {
@@ -1064,6 +1403,325 @@ mod tests {
         for (kind, models) in &all_models {
             assert!(!models.is_empty(), "{kind} should have models");
         }
+    }
+
+    // -- Joining lines keeps the query's meaning (#5)
+
+    #[test]
+    fn clean_generated_cypher_response_drops_line_comments_before_joining_lines() {
+        assert_eq!(
+            clean_generated_cypher_response("```cypher\nMATCH (p:Person) // all people\nRETURN p.name\n```"),
+            "MATCH (p:Person) RETURN p.name"
+        );
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_string_contents() {
+        assert_eq!(
+            clean_generated_cypher_response(
+                "MATCH (s:Site)\nWHERE s.url = 'http://x.io' AND s.note = 'a\nb'\nRETURN s"
+            ),
+            "MATCH (s:Site) WHERE s.url = 'http://x.io' AND s.note = 'a\nb' RETURN s"
+        );
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_block_comments_inline() {
+        assert_eq!(
+            clean_generated_cypher_response("MATCH (n) /* every\nnode */\nRETURN n"),
+            "MATCH (n) /* every node */ RETURN n"
+        );
+    }
+
+    // -- Explanation markers are only cut outside the query itself (#2)
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_note_as_a_map_key() {
+        let query = "MATCH (p:Person { note: 'vip' }) RETURN p";
+        assert_eq!(clean_generated_cypher_response(query), query);
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_markers_inside_strings() {
+        let query = "MATCH (r:Release) WHERE r.title CONTAINS 'Release Note: v2' RETURN r";
+        assert_eq!(clean_generated_cypher_response(query), query);
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_still_strips_trailing_notes() {
+        assert_eq!(
+            clean_generated_cypher_response("MATCH (p:Person { note: 'vip' }) RETURN p Note: returns VIPs"),
+            "MATCH (p:Person { note: 'vip' }) RETURN p"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("MATCH (n) RETURN n\nRationale: all nodes"),
+            "MATCH (n) RETURN n"
+        );
+    }
+
+    // -- Prose words are not mistaken for the start of the query (#6)
+
+    #[test]
+    fn clean_generated_cypher_response_skips_keywords_used_as_english_words() {
+        assert_eq!(
+            clean_generated_cypher_response("Here is a query to return every person: MATCH (p:Person) RETURN p.name"),
+            "MATCH (p:Person) RETURN p.name"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Sure, with this one\nmatch (n) return n"),
+            "match (n) return n"
+        );
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_load_csv_queries() {
+        let query = "LOAD CSV WITH HEADERS FROM 'file://x.csv' AS row RETURN row.name";
+        assert_eq!(clean_generated_cypher_response(query), query);
+        assert_eq!(clean_generated_cypher_response(&format!("Here you go: {query}")), query);
+    }
+
+    // -- Code on the opening fence line is kept (#7)
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_code_on_the_fence_line() {
+        assert_eq!(
+            clean_generated_cypher_response("```MATCH (n:Person)\nRETURN n.name\n```"),
+            "MATCH (n:Person) RETURN n.name"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("```cypher MATCH (n) RETURN n\n```"),
+            "MATCH (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("```Cypher\nMATCH (n) RETURN n\n```"),
+            "MATCH (n) RETURN n"
+        );
+    }
+
+    // -- Keywords in comments don't start the query
+
+    #[test]
+    fn clean_generated_cypher_response_ignores_keywords_in_leading_comments() {
+        assert_eq!(
+            clean_generated_cypher_response("// RETURN is only a note\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("/* scan */ match (n) RETURN n"),
+            "match (n) RETURN n"
+        );
+    }
+
+    // -- LOAD CSV needs a word boundary
+
+    #[test]
+    fn load_csv_needs_a_word_boundary_after_csv() {
+        assert!(is_load_csv("load csv from 'x' as r return r"));
+        assert!(!is_load_csv("load csvs using the query below"));
+        assert!(!is_load_csv("load csvfile from 'x'"));
+        assert_eq!(
+            clean_generated_cypher_response("Load CSVs using the query below:\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+    }
+
+    // -- Label predicates are not explanation markers
+
+    #[test]
+    fn clean_generated_cypher_response_keeps_note_label_predicates() {
+        for query in [
+            "MATCH (note) WHERE\tnote:Person RETURN note",
+            "MATCH (note) WHERE note:Person RETURN note",
+        ] {
+            assert_eq!(clean_generated_cypher_response(query), query.replace('\t', " "));
+        }
+    }
+
+    // -- An apostrophe in prose is not a string delimiter
+
+    #[test]
+    fn clean_generated_cypher_response_handles_contractions_in_prose() {
+        assert_eq!(
+            clean_generated_cypher_response("Here's the query:\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("It's simple: MATCH (p:Person) WHERE p.name = 'Ann' RETURN p"),
+            "MATCH (p:Person) WHERE p.name = 'Ann' RETURN p"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Here's what I'd run:\n// RETURN is only a note\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+    }
+
+    #[test]
+    fn clean_generated_cypher_response_ignores_keywords_inside_the_query_strings() {
+        assert_eq!(
+            clean_generated_cypher_response("Here is the query: return 'MATCH (n)' AS result"),
+            "return 'MATCH (n)' AS result"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Try this: return \"CREATE (n)\" AS text"),
+            "return \"CREATE (n)\" AS text"
+        );
+        // An apostrophe inside a word is not a quote, so the query after it is still found.
+        assert_eq!(
+            clean_generated_cypher_response("Use with care, here's: MATCH (n) WHERE n.name = 'Bob' RETURN n"),
+            "MATCH (n) WHERE n.name = 'Bob' RETURN n"
+        );
+        // A quote inside a prose comment doesn't open a string that hides the query.
+        assert_eq!(
+            clean_generated_cypher_response(
+                "Here it is, with a filter. // note \"the name\nMATCH (n) WHERE n.name = \"Bob\" RETURN n"
+            ),
+            "MATCH (n) WHERE n.name = \"Bob\" RETURN n"
+        );
+    }
+
+    // -- Parameter headers after a leading comment
+
+    #[test]
+    fn clean_generated_cypher_response_normalizes_param_headers_after_leading_comments() {
+        assert_eq!(
+            clean_generated_cypher_response("/* scan */ x=1 MATCH (n {v: $x}) RETURN n"),
+            "CYPHER x=1 MATCH (n {v: $x}) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("// params\nCYPHER x=1 MATCH (n {v: $x}) RETURN n"),
+            "CYPHER x=1 MATCH (n {v: $x}) RETURN n"
+        );
+    }
+
+    // -- Escaped quotes in parameter header values
+
+    #[test]
+    fn param_header_values_keep_escaped_quotes_and_spacing() {
+        assert_eq!(
+            clean_generated_cypher_response(r"names=['a\'  b', 'c'] MATCH (n) WHERE n.name IN $names RETURN n"),
+            r"CYPHER names=['a\'  b', 'c'] MATCH (n) WHERE n.name IN $names RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response(r"/* p */ s='x\'y,  z', n=1 MATCH (m {v: $s}) RETURN m"),
+            r"CYPHER s='x\'y,  z' n=1 MATCH (m {v: $s}) RETURN m"
+        );
+    }
+
+    // -- Choosing where the query starts after prose
+
+    #[test]
+    fn lowercase_clause_after_inline_prose_is_kept() {
+        assert_eq!(
+            clean_generated_cypher_response("Here you go, match (n) RETURN n"),
+            "match (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Try this, optional match (n) RETURN n"),
+            "optional match (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Then call db.labels() YIELD label RETURN label"),
+            "call db.labels() YIELD label RETURN label"
+        );
+    }
+
+    #[test]
+    fn a_keyword_introduced_by_a_colon_wins_over_uppercase_prose() {
+        assert_eq!(
+            clean_generated_cypher_response("The RETURN clause is followed by the query: MATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        // Among keywords after a colon, the one written like Cypher wins.
+        assert_eq!(
+            clean_generated_cypher_response(
+                "The requested operation: return every person. Query: MATCH (n:Person) RETURN n"
+            ),
+            "MATCH (n:Person) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Task: return every person. Query: match (n:Person) return n"),
+            "match (n:Person) return n"
+        );
+        // A label right after a colon is not an introduction: there is no space.
+        assert_eq!(
+            clean_generated_cypher_response("Sure MATCH (n:Create) RETURN n"),
+            "MATCH (n:Create) RETURN n"
+        );
+    }
+
+    #[test]
+    fn a_keyword_after_a_colon_later_in_the_reply_does_not_replace_the_query() {
+        // An explanation written after the query.
+        for note in [
+            "Explanation: MATCH finds every Person node.",
+            "Note: Return values are unordered.",
+            "Note: With large graphs add a LIMIT.",
+        ] {
+            assert_eq!(
+                clean_generated_cypher_response(&format!(
+                    "Sure! Here is the query.\nMATCH (p:Person) RETURN p.name\n{note}"
+                )),
+                "MATCH (p:Person) RETURN p.name",
+                "{note}"
+            );
+        }
+        assert_eq!(
+            clean_generated_cypher_response(
+                "Sure! MATCH (p:Person) RETURN p.name. Explanation: MATCH finds every node."
+            ),
+            "MATCH (p:Person) RETURN p.name."
+        );
+        // A colon inside a string.
+        for query in [
+            "MATCH (n:Post) WHERE n.title = 'Tip: Match cuts' RETURN n",
+            "MATCH (n) WHERE n.d CONTAINS 'to: return' RETURN n",
+            "MATCH (n) WHERE n.d CONTAINS 'Status: match (x)' RETURN n",
+        ] {
+            assert_eq!(clean_generated_cypher_response(&format!("Sure! {query}")), query);
+            assert_eq!(clean_generated_cypher_response(&format!("Here you go\n{query}")), query);
+        }
+        // A query after a colon still wins over prose, when nothing before it looks like one.
+        assert_eq!(
+            clean_generated_cypher_response("Here is the query: return 1"),
+            "return 1"
+        );
+    }
+
+    #[test]
+    fn a_query_spanning_lines_after_prose_keeps_its_first_clause() {
+        assert_eq!(
+            clean_generated_cypher_response("Sure! MATCH (n:Person)\nRETURN n"),
+            "MATCH (n:Person) RETURN n"
+        );
+    }
+
+    #[test]
+    fn keywords_in_comments_after_prose_are_not_the_start() {
+        assert_eq!(
+            clean_generated_cypher_response("Here is the query: // MATCH is just a note\nMATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("Here is the query: /* MATCH is only an example */ MATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+        // `//` in a URL is not a comment.
+        assert_eq!(
+            clean_generated_cypher_response("See https://neo4j.com/docs and run: MATCH (n) RETURN n"),
+            "MATCH (n) RETURN n"
+        );
+    }
+
+    #[test]
+    fn load_csv_ends_a_parameter_header() {
+        assert_eq!(
+            clean_generated_cypher_response("CYPHER url='file://x.csv' LOAD CSV FROM $url AS row RETURN row"),
+            "CYPHER url='file://x.csv' LOAD CSV FROM $url AS row RETURN row"
+        );
+        assert_eq!(
+            clean_generated_cypher_response("url='file://x.csv' LOAD CSV FROM $url AS row RETURN row"),
+            "CYPHER url='file://x.csv' LOAD CSV FROM $url AS row RETURN row"
+        );
     }
 
     // -- `provider:model` reaches its provider (#27)

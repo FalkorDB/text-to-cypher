@@ -1,0 +1,121 @@
+name: integration
+
+# Runs every test suite, including the integration tests in `tests/falkordb.rs`, against a real
+# FalkorDB. Pull requests and pushes use the released `latest` image, so a change in an unreleased
+# FalkorDB never blocks a merge. The daily scheduled run uses `edge`, so a FalkorDB change that
+# breaks text-to-cypher shows up the next morning instead of after a release.
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  # 02:00 UTC, the same slot as the FalkorDB clients' nightly runs.
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      falkordb_image_tag:
+        description: "falkordb/falkordb image tag to test against (default: latest)"
+        required: false
+        default: "latest"
+
+permissions:
+  contents: read
+
+# The event is part of the group, so a push to master never cancels or replaces the nightly run (a
+# cancelled nightly would raise a false alert). Only superseded pull request runs are cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The image tag is resolved once here: `jobs.<id>.services.<id>.image` cannot read the `env`
+  # context, so the test job takes it from this job's output.
+  falkordb-version:
+    name: Resolve FalkorDB version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - id: resolve
+        env:
+          # An explicit tag on manual runs, `edge` on the scheduled run, `latest` otherwise.
+          FALKORDB_VERSION: ${{ github.event.inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge' || 'latest') }}
+        run: |
+          if [[ ! "$FALKORDB_VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::'$FALKORDB_VERSION' is not a valid image tag"
+            exit 1
+          fi
+          echo "Testing against falkordb/falkordb:$FALKORDB_VERSION"
+          echo "version=$FALKORDB_VERSION" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test against falkordb/falkordb:${{ needs.falkordb-version.outputs.version }}
+    runs-on: ubuntu-latest
+    needs: falkordb-version
+    # A hung run is stopped and reported as `cancelled` instead of holding a runner for 6 hours.
+    timeout-minutes: 45
+    services:
+      falkordb:
+        image: falkordb/falkordb:${{ needs.falkordb-version.outputs.version }}
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-integration-
+            ${{ runner.os }}-cargo-
+
+      - name: Show the FalkorDB version
+        env:
+          CONTAINER: ${{ job.services.falkordb.id }}
+        run: docker exec "$CONTAINER" redis-cli MODULE LIST
+
+      # Every suite: the unit, binary and doc tests as in the build workflow, plus the integration
+      # tests that need the database.
+      - name: Run all tests
+        env:
+          FALKORDB_TEST_URL: falkor://127.0.0.1:6379
+        run: cargo test --features integration
+
+  # GitHub only emails whoever last edited the cron line, so a red nightly would go unnoticed.
+  # The shared reporter posts it to the drivers' Google Chat, or opens a tracking issue.
+  report-scheduled-failure:
+    name: Report scheduled failure
+    needs: [falkordb-version, test]
+    # `cancelled` too: a run stopped by its timeout reports `cancelled`, and a hung nightly is
+    # exactly what this alert is for.
+    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      issues: write # a called workflow can only lower the caller's permissions
+    # Pinned to a commit, and only the one secret it declares is passed. Dependabot keeps the pin
+    # current.
+    uses: FalkorDB/.github/.github/workflows/report-scheduled-failure.yml@5bc03e48c5138ab972571e25eeb34e05c5c7a304 # 2026-10-19
+    secrets:
+      DRIVERS_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.DRIVERS_GOOGLE_CHAT_WEBHOOK_URL }}
