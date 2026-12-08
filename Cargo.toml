@@ -62,7 +62,7 @@ aws-lc-rs = "1.17.0"
 # Server-specific dependencies (optional)
 actix-web = { version = "4", optional = true }
 actix-multipart = { version = "0.7", optional = true }
-actix-web-lab = { version = "0.24.3", optional = true }
+actix-web-lab = { version = "0.26.0", optional = true }
 utoipa = { version = "5.5.0", optional = true }
 utoipa-swagger-ui = { version = "9.0.2", features = ["actix-web"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
