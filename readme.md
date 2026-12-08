@@ -600,12 +600,31 @@ Run all tests:
 # Run library tests only
 cargo test --lib
 
-# Run all tests including integration tests
+# Run the unit, binary and doc tests (no database needed)
 cargo test
 
 # Run with output
 cargo test -- --nocapture
 ```
+
+### Integration tests
+
+[tests/falkordb.rs](tests/falkordb.rs) runs against a real FalkorDB: schema discovery, query
+execution, UDF discovery, and the full question-to-answer flow with a stubbed LLM, so it needs no
+API key. Start FalkorDB, then enable the `integration` feature:
+
+```bash
+docker run -d -p 6379:6379 falkordb/falkordb:latest
+cargo test --features integration
+```
+
+Set `FALKORDB_TEST_URL` to use another server (default `falkor://127.0.0.1:6379`).
+
+CI runs these on every pull request and push against `falkordb/falkordb:latest`, and every night at
+02:00 UTC against `falkordb/falkordb:edge`, so a FalkorDB change that breaks text-to-cypher is
+caught before it is released. A failed or hung nightly is reported through the shared FalkorDB
+reporter. To test another image tag, run the `integration` workflow by hand and set
+`falkordb_image_tag`.
 
 ## Development
 
