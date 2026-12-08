@@ -80,7 +80,7 @@ pub fn new(
 Creates a new client instance.
 
 **Parameters:**
-- `model`: AI model identifier (e.g., "gpt-4o-mini", "anthropic:claude-3", "gemini:gemini-2.0-flash-exp")
+- `model`: AI model identifier (e.g., "gpt-4o-mini", "anthropic::claude-3-5-haiku-latest", "gemini::gemini-2.0-flash"). `provider::model` is genai's form; `provider:model` with one colon is accepted for the cloud providers (openai, anthropic, gemini, groq, cohere, deepseek, xai) and for `ollama`. Other single-colon names, such as `llama3:8b`, are Ollama model tags.
 - `api_key`: API key for the AI service
 - `falkordb_connection`: FalkorDB connection string (e.g., "falkor://localhost:6379")
 
@@ -358,8 +358,8 @@ pub struct TokenUsage {
 The library uses the [genai](https://crates.io/crates/genai) crate, which supports:
 
 - **OpenAI**: `gpt-4o-mini`, `gpt-4o`, `gpt-4-turbo`, etc.
-- **Anthropic**: `anthropic:claude-3-5-sonnet-20241022`, `anthropic:claude-3-opus-20240229`
-- **Google Gemini**: `gemini:gemini-2.0-flash-exp`, `gemini:gemini-1.5-pro`
+- **Anthropic**: `anthropic::claude-3-5-sonnet-20241022`, `anthropic::claude-3-opus-20240229`
+- **Google Gemini**: `gemini::gemini-2.0-flash-exp`, `gemini::gemini-1.5-pro`
 - **And more**: Check [genai documentation](https://docs.rs/genai/latest/genai/) for full list
 
 ## Error Handling

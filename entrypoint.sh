@@ -18,5 +18,5 @@ mkdir -p /tmp/falkordb-import
 chown -R appuser:appuser /tmp/falkordb-import
 chmod -R 755 /tmp/falkordb-import
 
-# Start supervisord - it will manage all processes with integrated log formatting
+# Start supervisord - it runs every program and sends their output to the container log
 exec /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf
