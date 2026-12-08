@@ -499,17 +499,41 @@ fn create_snowflake_error_response(error_message: &str) -> HttpResponse {
 /// this bounds how long changes made by other clients stay invisible.
 const SCHEMA_CACHE_TIME_TO_LIVE: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How many graphs `SchemaCache` remembers individual invalidations for. Past this, it forgets
+/// them all and refuses every load that started before that point instead, so requests naming
+/// endless distinct graphs (e.g. deleting graphs that don't exist) can't grow it without bound.
+const MAX_TRACKED_INVALIDATIONS: usize = 1024;
+
 /// Discovered schemas keyed by (`FalkorDB` connection, graph name).
 ///
-/// Every graph has a generation that each invalidation bumps. A load records the generation
-/// before it starts discovery and publishes its result only if the generation is unchanged.
-/// The check and the insert run under the same lock as the invalidation, so a load that was
-/// in flight when a graph was deleted or cleared cannot restore the old schema.
-/// Clones share the same entries and generations.
+/// Invalidations are numbered by a counter. A load records the counter before it starts
+/// discovery and publishes its result only if its graph wasn't invalidated after that. The
+/// check and the insert run under the same lock as the invalidation, so a load that was in
+/// flight when a graph was deleted or cleared cannot restore the old schema.
+/// Clones share the same entries and invalidations.
 #[derive(Debug, Clone)]
 struct SchemaCache {
     entries: Cache<(String, String), String>,
-    generations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    invalidations: std::sync::Arc<std::sync::Mutex<Invalidations>>,
+}
+
+#[derive(Debug, Default)]
+struct Invalidations {
+    /// The number of the latest invalidation.
+    latest: u64,
+    /// The number of each graph's latest invalidation, for graphs invalidated since `forgotten`.
+    by_graph: std::collections::HashMap<String, u64>,
+    /// Graphs not in `by_graph` are treated as invalidated at this number.
+    forgotten: u64,
+}
+
+impl Invalidations {
+    fn of(
+        &self,
+        graph_name: &str,
+    ) -> u64 {
+        self.by_graph.get(graph_name).copied().unwrap_or(self.forgotten)
+    }
 }
 
 impl SchemaCache {
@@ -523,12 +547,12 @@ impl SchemaCache {
     ) -> Self {
         Self {
             entries: Cache::builder().max_capacity(max_capacity).time_to_live(time_to_live).build(),
-            generations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            invalidations: std::sync::Arc::default(),
         }
     }
 
-    fn lock_generations(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
-        self.generations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock_invalidations(&self) -> std::sync::MutexGuard<'_, Invalidations> {
+        self.invalidations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn get(
@@ -539,12 +563,9 @@ impl SchemaCache {
         self.entries.get(&schema_cache_key(falkordb_connection, graph_name))
     }
 
-    /// Returns the current generation of `graph_name`. Call it before starting discovery.
-    fn generation(
-        &self,
-        graph_name: &str,
-    ) -> u64 {
-        self.lock_generations().get(graph_name).copied().unwrap_or(0)
+    /// Returns the token to pass to `insert_if_current`. Call it before starting discovery.
+    fn generation(&self) -> u64 {
+        self.lock_invalidations().latest
     }
 
     /// Caches `schema` unless `graph_name` was invalidated after `generation` was read.
@@ -556,12 +577,12 @@ impl SchemaCache {
         generation: u64,
         schema: String,
     ) -> bool {
-        let generations = self.lock_generations();
-        if generations.get(graph_name).copied().unwrap_or(0) != generation {
+        let invalidations = self.lock_invalidations();
+        if invalidations.of(graph_name) > generation {
             return false;
         }
         self.entries.insert(schema_cache_key(falkordb_connection, graph_name), schema);
-        drop(generations);
+        drop(invalidations);
         true
     }
 
@@ -571,9 +592,17 @@ impl SchemaCache {
         &self,
         graph_name: &str,
     ) {
-        let mut generations = self.lock_generations();
-        let generation = generations.entry(graph_name.to_string()).or_insert(0);
-        *generation = generation.wrapping_add(1);
+        let mut invalidations = self.lock_invalidations();
+        invalidations.latest += 1;
+        let latest = invalidations.latest;
+        if invalidations.by_graph.len() >= MAX_TRACKED_INVALIDATIONS && !invalidations.by_graph.contains_key(graph_name)
+        {
+            // Forget every graph and treat them all as invalidated now instead: a load of any
+            // graph that is in flight is discarded, which only costs a repeated discovery.
+            invalidations.by_graph.clear();
+            invalidations.forgotten = latest;
+        }
+        invalidations.by_graph.insert(graph_name.to_string(), latest);
         let keys: Vec<(String, String)> = self
             .entries
             .iter()
@@ -583,7 +612,7 @@ impl SchemaCache {
         for key in keys {
             self.entries.invalidate(&key);
         }
-        drop(generations);
+        drop(invalidations);
     }
 }
 
@@ -1361,7 +1390,7 @@ async fn get_or_discover_schema(
     let schema = if let Some(schema) = cache.get(falkordb_connection, graph_name) {
         schema
     } else {
-        let generation = cache.generation(graph_name);
+        let generation = cache.generation();
         let Ok(schema) = discover_and_send_schema(falkordb_connection, graph_name, tx).await else {
             return None;
         };
@@ -1762,7 +1791,7 @@ async fn get_graph_schema_string(
     }
 
     // If not in cache, discover it
-    let generation = cache.generation(graph_name);
+    let generation = cache.generation();
     let schema = discover_graph_schema(falkordb_connection, graph_name).await?;
     let schema_json = serde_json::to_string(&schema).map_err(|e| format!("Failed to serialize schema: {e}"))?;
 
@@ -2875,7 +2904,7 @@ mod tests {
         graph: &str,
         schema: &str,
     ) {
-        let generation = cache.generation(graph);
+        let generation = cache.generation();
         assert!(cache.insert_if_current(connection, graph, generation, schema.to_string()));
     }
 
@@ -2906,7 +2935,7 @@ mod tests {
     #[test]
     fn load_started_before_invalidation_is_not_cached() {
         let cache = SchemaCache::new(10);
-        let generation = cache.generation("g");
+        let generation = cache.generation();
 
         // The graph is deleted while discovery is in flight.
         cache.invalidate_graph("g");
@@ -2922,11 +2951,30 @@ mod tests {
     #[test]
     fn invalidating_one_graph_does_not_discard_loads_of_another() {
         let cache = SchemaCache::new(10);
-        let generation = cache.generation("other");
+        let generation = cache.generation();
 
         cache.invalidate_graph("g");
 
         assert!(cache.insert_if_current("falkor://a:6379", "other", generation, "o".to_string()));
+    }
+
+    #[test]
+    fn invalidating_many_graphs_keeps_the_tracked_state_bounded() {
+        let cache = SchemaCache::new(10);
+        let generation = cache.generation();
+        cache.invalidate_graph("g");
+
+        // e.g. `/graph_delete` called with endless unique names of graphs that don't exist.
+        for i in 0..10 * MAX_TRACKED_INVALIDATIONS {
+            cache.invalidate_graph(&format!("missing-{i}"));
+        }
+        assert!(cache.lock_invalidations().by_graph.len() <= MAX_TRACKED_INVALIDATIONS);
+
+        // The load of "g" that was in flight when "g" was invalidated is still refused, even
+        // though "g" itself is no longer tracked.
+        assert!(!cache.insert_if_current("falkor://a:6379", "g", generation, "stale".to_string()));
+        insert(&cache, "falkor://a:6379", "g", "fresh");
+        assert_eq!(cache.get("falkor://a:6379", "g").as_deref(), Some("fresh"));
     }
 
     // -- Upload fields are size-limited while they arrive (#22)
