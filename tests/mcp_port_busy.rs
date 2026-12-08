@@ -20,6 +20,8 @@ impl Drop for Server {
     }
 }
 
+/// A port that was free a moment ago. Another process could take it before the server binds
+/// it; the server then exits, and the test fails showing the server log, which names the port.
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -68,10 +70,12 @@ fn rest_keeps_serving_when_the_mcp_port_is_taken() {
             .expect("start the server"),
     );
 
+    let server_log = || std::fs::read_to_string(&log_path).unwrap();
+
     let deadline = Instant::now() + Duration::from_secs(30);
     let response = loop {
         if let Some(status) = server.0.try_wait().unwrap() {
-            panic!("the server exited ({status}) because the MCP port was taken");
+            panic!("the server exited ({status}); server log:\n{}", server_log());
         }
         if let Some(response) = get(rest_port, "/configured-model") {
             break response;
@@ -79,17 +83,26 @@ fn rest_keeps_serving_when_the_mcp_port_is_taken() {
         assert!(Instant::now() < deadline, "REST did not answer within 30s");
         std::thread::sleep(Duration::from_millis(200));
     };
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(response.contains("openai::gpt-4o-mini"), "{response}");
+    // The messages show the server log rather than the response, which came from the network.
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "/configured-model did not answer 200; server log:\n{}",
+        server_log()
+    );
+    assert!(
+        response.contains("openai::gpt-4o-mini"),
+        "/configured-model did not name the configured model; server log:\n{}",
+        server_log()
+    );
 
     // Wait for MCP to report the failure, so the test can't pass with MCP simply not started.
     let failure = format!("MCP server on port {mcp_port} failed");
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !std::fs::read_to_string(&log_path).unwrap().contains(&failure) {
+    while !server_log().contains(&failure) {
         assert!(
             Instant::now() < deadline,
             "MCP did not report the busy port within 30s:\n{}",
-            std::fs::read_to_string(&log_path).unwrap()
+            server_log()
         );
         std::thread::sleep(Duration::from_millis(200));
     }
