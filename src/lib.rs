@@ -584,8 +584,11 @@ impl TextToCypherClient {
         &self,
         adapter_kind: AdapterKind,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let client = core::create_genai_client_with_endpoint(Some(&self.api_key), self.llm_endpoint.as_deref());
-        core::list_adapter_models_with_endpoint(adapter_kind, &client, self.llm_endpoint.as_deref()).await
+        let client = self.model_listing_client();
+        // Without a known provider the custom endpoint isn't used: there is no provider to keep it to.
+        let endpoint = core::model_provider(&self.model)
+            .and_then(|provider| core::listing_endpoint_for(adapter_kind, self.llm_endpoint.as_deref(), provider));
+        core::list_adapter_models_with_endpoint(adapter_kind, &client, endpoint).await
     }
 
     /// Lists all available models across all supported AI providers
@@ -604,6 +607,9 @@ impl TextToCypherClient {
     /// providers with a curated list still return models even when the configured API
     /// key does not match them. Providers without a curated list (e.g. Ollama) are only
     /// returned when reachable.
+    ///
+    /// The client's API key is sent only to the provider of the client's model; every other
+    /// provider is queried with its own default credentials (its environment variable).
     ///
     /// # Example
     ///
@@ -628,8 +634,29 @@ impl TextToCypherClient {
     pub async fn list_all_models(
         &self
     ) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
-        let client = core::create_genai_client_with_endpoint(Some(&self.api_key), self.llm_endpoint.as_deref());
-        core::list_all_models_with_endpoint(&client, self.llm_endpoint.as_deref()).await
+        let client = self.model_listing_client();
+        match core::model_provider(&self.model) {
+            Some(provider) => {
+                core::list_all_models_with_provider_endpoint(&client, self.llm_endpoint.as_deref(), provider).await
+            }
+            // Without a known provider the custom endpoint isn't used: there is no provider to keep it to.
+            None => core::list_all_models_with_endpoint(&client, None).await,
+        }
+    }
+
+    /// The `GenAI` client used for model listing.
+    ///
+    /// Listing queries several providers with one client, so the client's API key is only
+    /// sent to the provider of the client's own model (`self.model`). Every other provider
+    /// uses its default auth (its own environment variable), so an `OpenAI` key never
+    /// reaches Anthropic, Google, Groq or any other provider.
+    fn model_listing_client(&self) -> genai::Client {
+        core::model_provider(&self.model).map_or_else(
+            || core::create_genai_client_with_endpoint(None, None),
+            |provider| {
+                core::create_genai_client_for_provider(Some(&self.api_key), self.llm_endpoint.as_deref(), provider)
+            },
+        )
     }
 }
 
@@ -836,5 +863,51 @@ mod tests {
             let client = TextToCypherClient::new(model, "key", "falkor://localhost:6379");
             assert_eq!(client.model, model);
         }
+    }
+
+    /// The key a client would send for `model`, if it sends one.
+    async fn resolved_key(
+        client: &genai::Client,
+        model: &str,
+    ) -> Option<String> {
+        match client.resolve_service_target(model).await.unwrap().auth {
+            genai::resolver::AuthData::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// `list_models` and `list_all_models` list through `model_listing_client`; its key must
+    /// reach only the provider of the client's own model, however that model is written.
+    #[tokio::test]
+    async fn the_model_listing_client_sends_the_key_only_to_the_models_provider() {
+        for model in ["gpt-4o-mini", "openai::gpt-4o-mini", "openai:gpt-4o-mini"] {
+            let listing = TextToCypherClient::new(model, "sk-openai", "falkor://127.0.0.1:6379").model_listing_client();
+            assert_eq!(
+                resolved_key(&listing, "openai::gpt-4o-mini").await.as_deref(),
+                Some("sk-openai"),
+                "{model}"
+            );
+            for other in [
+                "anthropic::claude-3-5-haiku-latest",
+                "gemini::gemini-2.0-flash",
+                "groq::llama-3.1-8b-instant",
+            ] {
+                // Another provider may resolve its own key from the environment; only the
+                // OpenAI key must never be sent to it.
+                assert_ne!(
+                    resolved_key(&listing, other).await.as_deref(),
+                    Some("sk-openai"),
+                    "{model}: the OpenAI key must not be sent for {other}"
+                );
+            }
+        }
+
+        // A name genai doesn't recognise is used with Ollama, so the key stays away from OpenAI.
+        let listing =
+            TextToCypherClient::new("my-local-model", "sk-openai", "falkor://127.0.0.1:6379").model_listing_client();
+        assert_ne!(
+            resolved_key(&listing, "openai::gpt-4o-mini").await.as_deref(),
+            Some("sk-openai")
+        );
     }
 }
