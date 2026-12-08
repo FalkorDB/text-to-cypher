@@ -24,6 +24,8 @@ default = ["server", "falkordb-tracing"]
 # image; dependents that build the library with `default-features = false` (e.g. the napi bindings)
 # opt out, keeping their build lean and avoiding the deep async+tracing recursion-limit cost.
 falkordb-tracing = ["falkordb/tracing"]
+# Builds the tests in `tests/falkordb.rs`, which need a running FalkorDB (`FALKORDB_TEST_URL`).
+integration = []
 server = [
     "dep:actix-web",
     "dep:actix-multipart",
