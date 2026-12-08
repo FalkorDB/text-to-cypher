@@ -37,7 +37,7 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     services:
-      # For the tests that need a live database (`cargo test -- --ignored path_results`).
+      # For the tests that need a live database (`cargo test -- --ignored path_results fails_after_self_healing`).
       falkordb:
         image: falkordb/falkordb:v4.22.6
         ports:
@@ -80,7 +80,7 @@ jobs:
       - name: Run FalkorDB integration tests
         env:
           FALKORDB_TEST_URL: falkor://127.0.0.1:6379
-        run: cargo test -- --ignored path_results
+        run: cargo test -- --ignored path_results fails_after_self_healing
 
       - name: Build
         run: cargo build --release

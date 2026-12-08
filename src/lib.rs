@@ -223,6 +223,16 @@ pub struct TextToCypherClient {
 }
 
 impl TextToCypherClient {
+    /// Whether `provider` is only genai's guess for the client's model: genai falls back to
+    /// Ollama for any name it doesn't recognise, while an explicit `ollama:` / `ollama::` prefix
+    /// really selects Ollama.
+    fn is_ollama_fallback(
+        &self,
+        provider: AdapterKind,
+    ) -> bool {
+        provider == AdapterKind::Ollama && !self.model.to_ascii_lowercase().starts_with("ollama:")
+    }
+
     /// Creates a new `TextToCypherClient`.
     ///
     /// The client includes the built-in, read-only `FalkorDB` Cypher skills by default, so generated
@@ -608,6 +618,12 @@ impl TextToCypherClient {
     /// key does not match them. Providers without a curated list (e.g. Ollama) are only
     /// returned when reachable.
     ///
+    /// With a custom endpoint ([`Self::with_llm_endpoint`]) only the provider of the client's
+    /// model is listed, with exactly the models that endpoint serves, and an error is returned
+    /// if the endpoint can't be listed. A model name that names no provider (`qwen2.5-7b`) is
+    /// listed with the `Ollama` protocol, the one it chats with, so on a server that only speaks
+    /// the `OpenAI` protocol the error suggests naming the model `openai::<model>`.
+    ///
     /// The client's API key is sent only to the provider of the client's model; every other
     /// provider is queried with its own default credentials (its environment variable).
     ///
@@ -634,6 +650,27 @@ impl TextToCypherClient {
     pub async fn list_all_models(
         &self
     ) -> Result<std::collections::HashMap<AdapterKind, Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+        if self.llm_endpoint.as_deref().is_some_and(|endpoint| !endpoint.trim().is_empty()) {
+            // A custom endpoint is one server implementing the provider of this client's model;
+            // asking it once per provider would list its models under every provider.
+            if let Some(provider) = core::model_provider(&self.model).filter(|&p| !self.is_ollama_fallback(p)) {
+                let models = self.list_models(provider).await?;
+                return Ok(std::collections::HashMap::from([(provider, models)]));
+            }
+            // The model name doesn't say which protocol the server speaks (`Qwen/Qwen2.5-7B-Instruct`
+            // on vLLM, say), and genai chats with such a name over Ollama's protocol. List with that
+            // same protocol, so a listed model is one this client can use: an OpenAI-compatible-only
+            // server would answer an OpenAI listing but fail every chat request.
+            return match self.list_models(AdapterKind::Ollama).await {
+                Ok(models) => Ok(std::collections::HashMap::from([(AdapterKind::Ollama, models)])),
+                Err(e) => Err(format!(
+                    "{e}. The model name '{}' has no provider prefix, so it is used with Ollama's protocol; \
+                     for an OpenAI-compatible server, name it 'openai::{}'",
+                    self.model, self.model
+                )
+                .into()),
+            };
+        }
         let client = self.model_listing_client();
         match core::model_provider(&self.model) {
             Some(provider) => {

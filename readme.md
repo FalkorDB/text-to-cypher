@@ -135,6 +135,19 @@ cargo run --example list_client_models --no-default-features
 > configured. The curated catalog is intentionally small and high-confidence — update it
 > when adding support for newer models.
 >
+> With a custom endpoint (`with_llm_endpoint`, for example LM Studio, vLLM or a local
+> Ollama), the result is exactly the models that endpoint serves, listed under the
+> provider of the client's model. The curated catalog is not mixed in, and an error is
+> returned if the endpoint can't be reached.
+> The provider comes from the model name: a `provider::` prefix, one of the single-colon prefixes
+> `openai:`, `anthropic:`, `gemini:`, `groq:`, `cohere:`, `deepseek:`, `xai:` or `ollama:`,
+> or a name genai recognises as a provider's model, such as `gpt-4o` or `claude-…`. Any other name, such as
+> `qwen2.5-7b` or the Ollama tag `mistral:7b`, is listed and used with Ollama's protocol. A
+> local model named after one of the cloud providers, such as `deepseek:latest`, needs an
+> `ollama:` prefix (`ollama:deepseek:latest`). On a server
+> that only speaks the OpenAI protocol, such as LM Studio or vLLM, `list_all_models` then
+> returns an error that suggests the prefix, so name the model `openai::<model>` there.
+>
 > The client's API key is only sent to the provider of the client's model. Other
 > providers are queried with their own credentials (for example `ANTHROPIC_API_KEY`), so
 > an OpenAI key is never sent to Anthropic, Google or any other provider.
