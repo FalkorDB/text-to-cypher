@@ -2314,8 +2314,16 @@ async fn main() -> std::io::Result<()> {
     // Conditionally start MCP server based on configuration
     let mcp_handle = if config.should_start_mcp_server() {
         Some(tokio::spawn(async move {
-            if let Err(e) = run_mcp_server(mcp_port, rest_port).await {
-                tracing::error!("MCP server error: {}", e);
+            match run_mcp_server(mcp_port, rest_port).await {
+                // Only reached on Ctrl-C or SIGTERM: the MCP SDK installs its own handler for
+                // them and stops the server. Not a failure, so not a warning. It may not be
+                // logged at all: when the HTTP server stops first, this task is aborted below.
+                Ok(()) => tracing::info!("MCP server on port {mcp_port} stopped"),
+                Err(e) => {
+                    tracing::error!(
+                        "MCP server on port {mcp_port} failed: {e}. The REST API keeps running without MCP"
+                    );
+                }
             }
         }))
     } else {
@@ -2348,26 +2356,18 @@ async fn main() -> std::io::Result<()> {
     .bind(("0.0.0.0", rest_port))?
     .run();
 
-    // Run server(s) concurrently
-    if let Some(mcp_handle) = mcp_handle {
-        // Run both HTTP and MCP servers
-        tokio::select! {
-            result = http_server => {
-                tracing::info!("HTTP server stopped");
-                result
-            }
-            _ = mcp_handle => {
-                tracing::info!("MCP server stopped");
-                Ok(())
-            }
-        }
-    } else {
-        // Run only HTTP server
+    // The REST API is the main service and the process lives as long as it does. MCP is optional
+    // (it only starts when DEFAULT_MODEL and DEFAULT_KEY are set), so if it fails, for example
+    // because its port is taken, the failure is logged and REST keeps serving.
+    if mcp_handle.is_none() {
         tracing::info!("Running HTTP server only");
-        let result = http_server.await;
-        tracing::info!("HTTP server stopped");
-        result
     }
+    let result = http_server.await;
+    tracing::info!("HTTP server stopped");
+    if let Some(mcp_handle) = mcp_handle {
+        mcp_handle.abort();
+    }
+    result
 }
 
 #[derive(Deserialize)]
