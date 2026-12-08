@@ -33,17 +33,28 @@ async fn client() -> FalkorAsyncClient {
         .expect("connect to FalkorDB")
 }
 
-/// A graph name no other test (or earlier run) uses.
+/// A suffix unique to this test run. The process id alone is not enough: test runs in separate
+/// containers sharing one `FalkorDB` can have the same process id.
+fn run_id() -> &'static str {
+    static RUN_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUN_ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("{}_{nanos:x}", std::process::id())
+    })
+}
+
+/// A graph name no other test, or other run, uses.
 fn graph_name(test: &str) -> String {
-    format!("t2c_it_{test}_{}", std::process::id())
+    format!("t2c_it_{test}_{}", run_id())
 }
 
 /// Creates a small movie graph: two people, two movies, `ACTED_IN` with a `role`.
 async fn seed_movies(graph: &str) {
     let client = client().await;
     let mut graph = client.select_graph(graph);
-    // Drop leftovers from an earlier run that was stopped before it cleaned up.
-    let _ = graph.delete().await;
     graph
         .query(
             "CREATE (keanu:Person {name: 'Keanu Reeves', born: 1964}), \
@@ -212,14 +223,13 @@ async fn read_queries_return_rows_and_writes_are_refused_when_read_only() {
     );
     assert!(write.is_err(), "a write ran in read-only mode: {write:?}");
     let people = people.expect("count people");
-    assert!(people.contains('2') && !people.contains('3'), "{people}");
+    assert_eq!(people, "2", "the write changed the graph");
 }
 
 #[tokio::test]
 async fn udf_discovery_lists_a_loaded_library() {
     let client = client().await;
-    let library = format!("t2c_it_{}", std::process::id());
-    let _ = client.udf_delete(&library).await;
+    let library = format!("t2c_it_{}", run_id());
     client
         .udf_load(
             &library,
@@ -311,10 +321,7 @@ async fn a_query_the_database_rejects_is_healed_and_answered() {
         Some("MATCH (m:Movie) RETURN count(m)"),
         "{response:?}"
     );
-    assert!(
-        response.cypher_result.as_deref().unwrap_or_default().contains('2'),
-        "{response:?}"
-    );
+    assert_eq!(response.cypher_result.as_deref(), Some("2"), "{response:?}");
     assert_eq!(response.answer.as_deref(), Some("There are 2 movies."), "{response:?}");
 
     let requests = requests.lock().unwrap();
