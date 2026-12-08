@@ -14,6 +14,7 @@
 #![cfg(feature = "integration")]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use falkordb::{FalkorAsyncClient, FalkorClientBuilder, FalkorConnectionInfo};
 use text_to_cypher::core::{discover_graph_schema, discover_udfs, execute_cypher_query};
@@ -24,13 +25,35 @@ fn connection() -> String {
     std::env::var("FALKORDB_TEST_URL").unwrap_or_else(|_| "falkor://127.0.0.1:6379".to_string())
 }
 
+/// Connects to `FalkorDB`, waiting up to 30 seconds for a server that is still starting.
 async fn client() -> FalkorAsyncClient {
-    let info: FalkorConnectionInfo = connection().as_str().try_into().expect("connection info");
-    FalkorClientBuilder::new_async()
-        .with_connection_info(info)
-        .build()
-        .await
-        .expect("connect to FalkorDB")
+    async fn try_connect() -> Result<FalkorAsyncClient, String> {
+        let info: FalkorConnectionInfo = connection().as_str().try_into().map_err(|e| format!("{e}"))?;
+        let client = FalkorClientBuilder::new_async()
+            .with_connection_info(info)
+            .build()
+            .await
+            .map_err(|e| format!("{e}"))?;
+        // A server that accepts connections but is still loading does not answer yet.
+        client.list_graphs().await.map_err(|e| format!("{e}"))?;
+        Ok(client)
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        // Bounded, so a server that accepts the connection but never replies can't hang the test.
+        let error = match tokio::time::timeout(Duration::from_secs(5), try_connect()).await {
+            Ok(Ok(client)) => return client,
+            Ok(Err(error)) => error,
+            Err(_) => "no reply within 5 seconds".to_string(),
+        };
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "FalkorDB at {} did not answer within 30 seconds: {error}",
+            connection()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// A suffix unique to this test run. The process id alone is not enough: test runs in separate
