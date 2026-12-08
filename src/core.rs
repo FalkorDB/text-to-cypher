@@ -1910,6 +1910,75 @@ mod tests {
         );
     }
 
+    // -- `provider:model` reaches its provider (#27)
+
+    #[test]
+    fn single_colon_provider_names_are_normalized() {
+        assert_eq!(normalize_model_name("openai:gpt-4o-mini"), "openai::gpt-4o-mini");
+        assert_eq!(
+            normalize_model_name("anthropic:claude-3-5-haiku-latest"),
+            "anthropic::claude-3-5-haiku-latest"
+        );
+        assert_eq!(
+            normalize_model_name("Gemini:gemini-2.0-flash"),
+            "gemini::gemini-2.0-flash"
+        );
+        assert_eq!(normalize_model_name("ollama:llama3:8b"), "ollama::llama3:8b");
+    }
+
+    #[test]
+    fn other_model_names_are_unchanged() {
+        for model in [
+            "openai::gpt-4o-mini",
+            "gpt-4o-mini",
+            "llama3:8b",
+            "mistral:7b",
+            "qwen2.5:7b",
+            "deepseek-r1:8b",
+        ] {
+            assert_eq!(normalize_model_name(model), model);
+        }
+    }
+
+    #[test]
+    fn normalized_single_colon_names_resolve_to_their_provider() {
+        assert_eq!(
+            AdapterKind::from_model("openai:gpt-4o-mini").unwrap(),
+            AdapterKind::Ollama,
+            "genai's own reading"
+        );
+        assert_eq!(
+            AdapterKind::from_model(&normalize_model_name("openai:gpt-4o-mini")).unwrap(),
+            AdapterKind::OpenAI
+        );
+        assert_eq!(
+            AdapterKind::from_model(&normalize_model_name("anthropic:claude-3-5-haiku-latest")).unwrap(),
+            AdapterKind::Anthropic
+        );
+    }
+
+    #[test]
+    fn every_single_colon_provider_resolves_to_itself() {
+        for (provider, adapter) in [
+            ("openai", AdapterKind::OpenAI),
+            ("anthropic", AdapterKind::Anthropic),
+            ("gemini", AdapterKind::Gemini),
+            ("groq", AdapterKind::Groq),
+            ("cohere", AdapterKind::Cohere),
+            ("deepseek", AdapterKind::DeepSeek),
+            ("xai", AdapterKind::Xai),
+            ("ollama", AdapterKind::Ollama),
+        ] {
+            let model = normalize_model_name(&format!("{provider}:some-model"));
+            assert_eq!(model, format!("{provider}::some-model"));
+            assert_eq!(AdapterKind::from_model(&model).unwrap(), adapter, "{provider}");
+        }
+        // Already in genai's form, the name is left alone (normalizing twice changes nothing).
+        assert_eq!(normalize_model_name("openai::gpt-4o"), "openai::gpt-4o");
+        // A provider with no model name is passed on as written; the provider rejects it.
+        assert_eq!(normalize_model_name("openai:"), "openai::");
+    }
+
     // -- Provider of a model name, and where a custom endpoint applies
 
     #[test]
