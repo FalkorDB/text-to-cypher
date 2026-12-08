@@ -611,15 +611,15 @@ cargo test -- --nocapture
 
 [tests/falkordb.rs](tests/falkordb.rs) runs against a real FalkorDB: schema discovery, query
 execution, UDF discovery, and the full question-to-answer flow with a stubbed LLM, so it needs no
-API key. Start a throwaway FalkorDB, run the tests with the `integration` feature against it, then
-stop it (it is removed when stopped). The tests wait up to 30 seconds for FalkorDB to answer, and
-fail with a clear message if it does not. If the container can't start, for example because port
-6379 is taken, the tests don't run:
+API key. This starts a throwaway FalkorDB, runs the tests with the `integration` feature against
+it, and stops it again (it is removed when stopped), keeping the tests' exit status. The tests wait
+up to 30 seconds for FalkorDB to answer, and fail with a clear message if it does not. If the
+container can't start, for example because port 6379 is taken, the tests don't run:
 
 ```bash
 docker run -d --rm --name falkordb-test -p 6379:6379 falkordb/falkordb:latest &&
-  FALKORDB_TEST_URL=falkor://127.0.0.1:6379 cargo test --features integration
-docker stop falkordb-test
+  (trap 'docker stop falkordb-test >/dev/null' EXIT
+   FALKORDB_TEST_URL=falkor://127.0.0.1:6379 cargo test --features integration)
 ```
 
 To use a FalkorDB that is already running somewhere else, skip the container and point the tests
