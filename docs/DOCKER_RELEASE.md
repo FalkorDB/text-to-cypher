@@ -49,9 +49,14 @@ on:
 ### 2. Binary Download Strategy
 The Dockerfile downloads pre-built binaries from the GitHub release:
 ```dockerfile
-ARG VERSION=v0.1.0-alpha.1
-wget -O /tmp/text-to-cypher.tar.gz \
-  "https://github.com/FalkorDB/text-to-cypher/releases/download/${VERSION}/text-to-cypher-linux-${RUST_ARCH}.tar.gz"
+# A release tag such as v0.3.1, or latest
+ARG VERSION=latest
+RUN if [ "${VERSION}" = "latest" ]; then \
+      URL="https://github.com/FalkorDB/text-to-cypher/releases/latest/download/text-to-cypher-linux-${RUST_ARCH}.tar.gz"; \
+    else \
+      URL="https://github.com/FalkorDB/text-to-cypher/releases/download/${VERSION}/text-to-cypher-linux-${RUST_ARCH}.tar.gz"; \
+    fi && \
+    wget -O /tmp/text-to-cypher.tar.gz "${URL}"
 ```
 
 ### 3. Multi-Platform Build
