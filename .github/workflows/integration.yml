@@ -25,9 +25,11 @@ on:
 permissions:
   contents: read
 
+# The event is part of the group, so a push to master never cancels or replaces the nightly run (a
+# cancelled nightly would raise a false alert). Only superseded pull request runs are cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
