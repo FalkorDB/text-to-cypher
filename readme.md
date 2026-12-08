@@ -615,9 +615,17 @@ API key. Start FalkorDB, then enable the `integration` feature:
 
 ```bash
 docker run -d --name falkordb-test -p 6379:6379 falkordb/falkordb:latest
-# Wait up to 30 seconds for FalkorDB to accept connections
-for _ in $(seq 30); do docker exec falkordb-test redis-cli ping >/dev/null 2>&1 && break; sleep 1; done
-cargo test --features integration
+# Wait up to 30 seconds for FalkorDB to accept connections, then run the tests
+ready=no
+for _ in $(seq 30); do
+  docker exec falkordb-test redis-cli ping >/dev/null 2>&1 && { ready=yes; break; }
+  sleep 1
+done
+if [ "$ready" = yes ]; then
+  cargo test --features integration
+else
+  echo "FalkorDB did not start within 30 seconds" >&2
+fi
 ```
 
 Set `FALKORDB_TEST_URL` to use another server (default `falkor://127.0.0.1:6379`).
