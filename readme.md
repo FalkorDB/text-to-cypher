@@ -283,7 +283,7 @@ install it on NixOS, add this flake as an input and put
 
 FalkorDB itself still runs in Docker (`virtualisation.docker.enable = true;` on NixOS).
 `just nix-check` runs the same checks as the `Nix` CI workflow: `nix flake check` (which builds
-the package), a build of every target, and clippy. With
+the package and runs the tests in the sandbox) and clippy in the dev shell. With
 [direnv](https://direnv.net/) and nix-direnv, `echo "use flake" > .envrc && direnv allow` loads
 the shell automatically whenever you `cd` into the repository.
 

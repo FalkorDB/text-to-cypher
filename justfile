@@ -65,8 +65,13 @@ fmt:
 clippy:
     cargo clippy --all-targets --all-features -- -W clippy::pedantic -W clippy::nursery -D warnings
 
+# Run clippy on the library alone, without the server feature (how dependents like the napi
+# bindings build it)
+clippy-lib:
+    cargo clippy --lib --no-default-features -- -W clippy::pedantic -W clippy::nursery -D warnings
+
 # Run all lints (fmt + clippy)
-lint: fmt clippy
+lint: fmt clippy clippy-lib
 
 # Run all tests
 test:
@@ -75,12 +80,10 @@ test:
 # Full CI check: lint + test
 check: lint test
 
-# Build and lint inside the Nix dev shell (what the Nix CI workflow runs; see flake.nix).
-# `nix flake check` also builds and tests the `nix build` package in the sandbox.
-nix-check: && clippy
+# What the Nix CI workflow runs (see flake.nix): `nix flake check` builds the `nix build` package
+# in the sandbox and runs the tests there, then clippy runs in the dev shell.
+nix-check: && clippy clippy-lib
     nix flake check -L
-    cargo build --all-targets --all-features
-    cargo build --lib --no-default-features
 
 # ── Run ───────────────────────────────────────────────────────────────────────
 
