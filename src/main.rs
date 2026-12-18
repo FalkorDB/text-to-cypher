@@ -8,10 +8,10 @@ use ::text_to_cypher::core::{
 use ::text_to_cypher::skills::{self, SkillCatalog, SkillProfile};
 use ::text_to_cypher::udf::UdfError;
 use actix_multipart::Multipart;
+use actix_sse::{self as sse, Sse};
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
 use actix_web::{App, HttpServer, Responder, Result, post};
-use actix_web_lab::sse::{self, Sse};
 use falkordb::ConfigValue;
 use falkordb::FalkorConnectionInfo;
 use futures_util::StreamExt;
