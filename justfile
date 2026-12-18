@@ -75,6 +75,13 @@ test:
 # Full CI check: lint + test
 check: lint test
 
+# Build and lint inside the Nix dev shell (what the Nix CI workflow runs; see flake.nix)
+nix-check:
+    nix flake check
+    cargo build --all-targets
+    cargo build --lib --no-default-features
+    cargo clippy -- -W clippy::pedantic -W clippy::nursery -D warnings
+
 # ── Run ───────────────────────────────────────────────────────────────────────
 
 # Run the server in development mode (downloads skills if missing)

@@ -261,6 +261,26 @@ The local development setup requires:
 - **FalkorDB instance**: Running on port 6379 (can be Docker or native)
 - **Rust environment**: For building and running the text-to-cypher service
 
+#### Nix / NixOS
+
+The repository ships a `flake.nix` with a development shell for Linux (`x86_64-linux` and
+`aarch64-linux`; macOS is not supported). It provides the Rust toolchain (`rustc`, `cargo`,
+`clippy`, `rustfmt`, `rust-analyzer`), `cmake` and `pkg-config` for the native crypto build,
+`just`, `curl`, `tar` and the Docker client.
+
+```bash
+nix develop                     # enter the shell
+just build                      # then use the recipes as usual
+just dev                        # run the server (downloads skills if missing)
+
+nix develop -c just check       # or run one command without entering the shell
+```
+
+FalkorDB itself still runs in Docker (`virtualisation.docker.enable = true;` on NixOS).
+`just nix-check` runs the same build-and-lint check as the `Nix` CI workflow. With
+[direnv](https://direnv.net/) and nix-direnv, `echo "use flake" > .envrc && direnv allow` loads
+the shell automatically whenever you `cd` into the repository.
+
 ## API Documentation
 
 The API includes comprehensive Swagger UI documentation available at `/swagger-ui/` when running the server.
