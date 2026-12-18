@@ -58,7 +58,8 @@ redis = { version = "1", default-features = false }
 async-trait = "0.1.89"
 futures = "0.3.31"
 regex = "1.12"
-# Force aws-lc-rs 1.15.3 which uses aws-lc-sys 0.36.0 (fixes Alpine/ARM64 cross-compilation)
+# Not used directly: sets a version floor for the aws-lc-rs that rustls pulls in. aws-lc-sys 0.36+
+# (aws-lc-rs 1.15.3+) fixed Alpine/ARM64 cross-compilation; 1.20.0 resolves to aws-lc-sys 0.48.0.
 aws-lc-rs = "1.20.0"
 
 # Server-specific dependencies (optional)
