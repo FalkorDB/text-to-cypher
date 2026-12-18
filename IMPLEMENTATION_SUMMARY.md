@@ -15,7 +15,7 @@ This implementation enables text-to-cypher to be used as a Rust library, not jus
 **Feature-based dependency management:**
 - Created `server` feature (enabled by default)
 - Made REST API dependencies optional:
-  - actix-web, actix-multipart, actix-web-lab
+  - actix-web, actix-multipart, actix-sse
   - utoipa, utoipa-swagger-ui
   - dashmap, tokio-stream
   - rust-mcp-sdk, dotenvy, moka

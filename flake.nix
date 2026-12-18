@@ -29,8 +29,8 @@
           # The build script copies the zip with its permissions and may run more than once, so
           # give it a writable copy rather than the read-only store path.
           swaggerUi = pkgs.fetchurl {
-            url = "https://github.com/swagger-api/swagger-ui/archive/refs/tags/v5.17.14.zip";
-            sha256 = "1p6cf4zf3jrswqa9b7wwgxhp3ca2v5qrzxzfp8gv35r0h78484j8";
+            url = "https://github.com/swagger-api/swagger-ui/archive/refs/tags/v5.32.6.zip";
+            sha256 = "151km8lb7vziw99zkwg3jrpqkwhqzjqpwm367y1rmdar2l4pxh5k";
           };
           preConfigure = ''
             install -m 644 "$swaggerUi" "$TMPDIR/swagger-ui.zip"
