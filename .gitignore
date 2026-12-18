@@ -10,3 +10,6 @@ nodes.csv
 load_data.sh
 .idea
 /skills/
+# nix build output
+/result
+/result-*
