@@ -156,7 +156,8 @@ mod tests {
     fn static_models_uncatalogued_provider_empty() {
         // Ollama is a known provider but intentionally has no curated catalog
         // (its models are listed from a local daemon).
-        assert!(static_models(AdapterKind::Ollama).is_empty());
+        let models = static_models(AdapterKind::Ollama);
+        assert!(models.is_empty(), "{models:?}");
     }
 
     #[test]

@@ -410,7 +410,7 @@ mod tests {
     fn test_builtin_render_all_content_within_budget() {
         // Non-tool providers inline the full built-in bodies; guard against unbounded prompt growth.
         let rendered = SkillCatalog::builtin().render_all_content();
-        assert!(!rendered.is_empty());
+        assert!(!rendered.is_empty(), "rendered catalog should not be empty");
         assert!(
             rendered.len() < 8_000,
             "built-in inline content too large: {} bytes",
@@ -425,7 +425,8 @@ mod tests {
         assert_eq!(catalog.len(), 0);
         assert_eq!(catalog.render_catalog(), "");
         assert_eq!(catalog.render_all_content(), "");
-        assert!(catalog.skill_ids().is_empty());
+        let ids = catalog.skill_ids();
+        assert!(ids.is_empty(), "{ids:?}");
     }
 
     #[test]

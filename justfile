@@ -63,7 +63,7 @@ fmt:
 
 # Run clippy with CI-level strictness
 clippy:
-    cargo clippy -- -W clippy::pedantic -W clippy::nursery -D warnings
+    cargo clippy --all-targets --all-features -- -W clippy::pedantic -W clippy::nursery -D warnings
 
 # Run all lints (fmt + clippy)
 lint: fmt clippy
@@ -75,12 +75,12 @@ test:
 # Full CI check: lint + test
 check: lint test
 
-# Build and lint inside the Nix dev shell (what the Nix CI workflow runs; see flake.nix)
-nix-check:
-    nix flake check
-    cargo build --all-targets
+# Build and lint inside the Nix dev shell (what the Nix CI workflow runs; see flake.nix).
+# `nix flake check` also builds and tests the `nix build` package in the sandbox.
+nix-check: && clippy
+    nix flake check -L
+    cargo build --all-targets --all-features
     cargo build --lib --no-default-features
-    cargo clippy -- -W clippy::pedantic -W clippy::nursery -D warnings
 
 # ── Run ───────────────────────────────────────────────────────────────────────
 

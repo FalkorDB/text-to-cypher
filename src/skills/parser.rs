@@ -139,7 +139,7 @@ MATCH (n:Person) WHERE n.age > 30 RETURN n
         let skill = parse_skill("empty-body", raw).unwrap();
         assert_eq!(skill.id, "empty-body");
         assert_eq!(skill.name, "Empty Body Skill");
-        assert!(skill.content.is_empty());
+        assert!(skill.content.is_empty(), "{:?}", skill.content);
     }
 
     #[test]

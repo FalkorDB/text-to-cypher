@@ -10,7 +10,7 @@ cargo build --release
 cargo build --lib --no-default-features
 
 # Lint — CI uses pedantic + nursery and treats warnings as errors
-cargo clippy -- -W clippy::pedantic -W clippy::nursery -D warnings
+cargo clippy --all-targets --all-features -- -W clippy::pedantic -W clippy::nursery -D warnings
 
 # Format check (uses rustfmt.toml: edition 2024, max_width 120)
 cargo fmt -- --check

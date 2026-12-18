@@ -32,6 +32,19 @@ jobs:
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: NixOS package build (nix build, sandboxed, runs the tests)
+        run: nix build -L
+      - name: Smoke-test the built binary
+        run: |
+          REST_PORT=18080 MCP_PORT=13001 ./result/bin/text-to-cypher &
+          pid=$!
+          for _ in $(seq 1 30); do
+            if curl -sf -o /dev/null http://127.0.0.1:18080/swagger-ui/index.html; then
+              kill "$pid"; exit 0
+            fi
+            sleep 1
+          done
+          kill "$pid"; echo "server did not serve /swagger-ui/" >&2; exit 1
       - name: Build and lint in the Nix dev shell
         # `just` itself comes from the dev shell, so nothing else needs installing.
         run: nix develop --command just nix-check
