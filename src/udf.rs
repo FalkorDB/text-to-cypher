@@ -488,7 +488,8 @@ mod tests {
     #[test]
     fn empty_and_from_libraries() {
         assert!(UdfCatalog::empty().is_empty());
-        assert!(UdfCatalog::empty().libraries().is_empty());
+        let catalog = UdfCatalog::empty();
+        assert!(catalog.libraries().is_empty(), "{catalog:?}");
 
         let catalog = UdfCatalog::from_libraries(vec![UdfLibrary {
             name: "lib".to_string(),
@@ -594,7 +595,8 @@ mod tests {
         ])]);
         let catalog = UdfCatalog::parse_redis_value(&odd);
         assert_eq!(catalog.libraries()[0].name, "mylib");
-        assert!(catalog.libraries()[0].functions.is_empty());
+        let functions = &catalog.libraries()[0].functions;
+        assert!(functions.is_empty(), "{functions:?}");
 
         // A top-level entry that is neither a map nor an array contributes nothing.
         let non_entry = redis::Value::Array(vec![redis::Value::Int(5)]);

@@ -1,7 +1,7 @@
 //! The REST API is the main service: when the optional MCP server can't start (its port is
 //! taken), the process must keep running and REST must keep answering.
 //!
-//! Starts the real binary, so it needs neither FalkorDB nor an API key: `/configured-model`
+//! Starts the real binary, so it needs neither `FalkorDB` nor an API key: `/configured-model`
 //! only reads the configuration.
 #![cfg(feature = "server")]
 

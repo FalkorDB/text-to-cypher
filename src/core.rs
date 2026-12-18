@@ -2124,7 +2124,7 @@ mod tests {
         assert_eq!(normalize_model_name("gpt-4o-mini"), "gpt-4o-mini");
     }
 
-    /// The answer for a single-colon `openai:` model goes to the endpoint's OpenAI chat API,
+    /// The answer for a single-colon `openai:` model goes to the endpoint's `OpenAI` chat API,
     /// the protocol it is listed with, not to Ollama's `/api/chat`.
     #[tokio::test]
     async fn a_single_colon_openai_model_chats_over_the_openai_protocol() {

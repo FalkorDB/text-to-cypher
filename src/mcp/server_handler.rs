@@ -613,7 +613,8 @@ mod tests {
         let split = event.iter().position(|&b| b == 0xE2).unwrap() + 1;
 
         let mut lines = SseDataLines::default();
-        assert!(lines.push(&event[..split]).is_empty());
+        let pushed = lines.push(&event[..split]);
+        assert!(pushed.is_empty(), "{pushed:?}");
         assert_eq!(lines.push(&event[split..]), vec![r#"{"Result":"café ✓"}"#.to_string()]);
     }
 

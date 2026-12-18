@@ -595,7 +595,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_udfs_off_returns_empty() {
         let text = resolve_udfs(&UdfSource::Off, "falkor://127.0.0.1:6379", false, false).await;
-        assert!(text.is_empty());
+        assert!(text.is_empty(), "{text:?}");
     }
 
     #[tokio::test]
@@ -612,7 +612,7 @@ mod tests {
     async fn resolve_udfs_discover_skips_when_cypher_only_without_connection() {
         // cypher_only with no custom connection => no live database => empty (no discovery attempted).
         let text = resolve_udfs(&UdfSource::Discover, "falkor://127.0.0.1:6379", true, false).await;
-        assert!(text.is_empty());
+        assert!(text.is_empty(), "{text:?}");
     }
 
     #[test]
