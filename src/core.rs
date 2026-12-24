@@ -896,6 +896,20 @@ pub fn api_key_applies_to(
     provider_of(key_provider) == provider_of(adapter)
 }
 
+/// A `GenAI` client builder whose HTTP client does not follow redirects.
+///
+/// An application may let its users choose the LLM endpoint but restrict which hosts are
+/// allowed. Following a redirect would send the request, and with `307`/`308` the prompt and the
+/// graph schema too, to a host the application never checked. LLM APIs do not need redirects;
+/// one is reported as an error, like any other unsuccessful status.
+fn genai_client_builder() -> genai::ClientBuilder {
+    let http_client = llm_http::Client::builder()
+        .redirect(llm_http::redirect::Policy::none())
+        .build()
+        .expect(GENAI_CLIENT_BUILD_FAILED);
+    GenAiClient::builder().with_reqwest(http_client)
+}
+
 fn build_genai_client(
     api_key: Option<&str>,
     llm_endpoint: Option<&str>,
@@ -905,10 +919,10 @@ fn build_genai_client(
     let has_endpoint = llm_endpoint.is_some_and(|endpoint| !endpoint.trim().is_empty());
 
     if !has_api_key && !has_endpoint {
-        return GenAiClient::new().expect(GENAI_CLIENT_BUILD_FAILED);
+        return genai_client_builder().build().expect(GENAI_CLIENT_BUILD_FAILED);
     }
 
-    let mut builder = GenAiClient::builder();
+    let mut builder = genai_client_builder();
 
     if let Some(key) = api_key {
         let key = key.to_string();
@@ -2050,6 +2064,68 @@ mod tests {
             !base_url(anthropic).contains("127.0.0.1"),
             "Anthropic must keep its own endpoint"
         );
+    }
+
+    // -- Redirects from an LLM endpoint are refused, not followed
+
+    /// Answers every request on a local port with `response`, and counts the requests.
+    async fn serve_raw(response: String) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = [0_u8; 8192];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (endpoint, hits)
+    }
+
+    #[tokio::test]
+    async fn llm_requests_do_not_follow_redirects() {
+        use futures::StreamExt;
+        use std::sync::atomic::Ordering;
+
+        let (internal, internal_hits) =
+            serve_raw("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()).await;
+        let chat = || genai::chat::ChatRequest::from_user("the prompt");
+
+        for status in [301, 302, 303, 307, 308] {
+            let (redirector, redirector_hits) = serve_raw(format!(
+                "HTTP/1.1 {status} Redirect\r\nlocation: {internal}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            ))
+            .await;
+
+            for api_key in [Some("k"), None] {
+                let client = create_genai_client_with_endpoint(api_key, Some(&redirector));
+
+                assert!(
+                    client.exec_chat("ollama::m", chat(), None).await.is_err(),
+                    "chat, {status}"
+                );
+
+                let stream_failed = match client.exec_chat_stream("ollama::m", chat(), None).await {
+                    Err(_) => true,
+                    Ok(response) => response.stream.any(|event| async move { event.is_err() }).await,
+                };
+                assert!(stream_failed, "streamed chat, {status}");
+
+                let models = list_adapter_models_with_endpoint(AdapterKind::Ollama, &client, Some(&redirector)).await;
+                assert!(models.is_err(), "model list, {status}");
+            }
+            assert_eq!(
+                redirector_hits.load(Ordering::SeqCst),
+                6,
+                "requests that reached the endpoint, {status}"
+            );
+        }
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0, "a redirect was followed");
     }
 
     // -- Model listing with a custom endpoint returns what that endpoint serves (#30)

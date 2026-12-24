@@ -51,6 +51,9 @@ serde_yaml_ng = "0.10"
 tracing = { version = "0.1", features = ["default"] }
 tokio = { version = "1.52.3", features = ["full"] }
 genai = "0.7.0"
+# The reqwest genai is built on, to give it an HTTP client that does not follow redirects. Renamed
+# because the server feature uses an older reqwest. TLS and the other features come from genai.
+llm-http = { package = "reqwest", version = "0.13", default-features = false }
 falkordb = { version = "0.12.0", features = ["tokio"] }
 # `falkordb` returns `redis::Value` from `udf_list`; depend on the same redis (cargo unifies to one
 # copy) so we can parse the `GRAPH.UDF LIST` reply in `src/udf.rs`.
