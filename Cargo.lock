@@ -3023,6 +3023,7 @@ dependencies = [
  "redis",
  "regex",
  "reqwest 0.12.28",
+ "reqwest 0.13.2",
  "rust-mcp-sdk",
  "serde",
  "serde_json",
