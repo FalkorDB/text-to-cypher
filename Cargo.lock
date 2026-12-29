@@ -995,9 +995,9 @@ dependencies = [
 
 [[package]]
 name = "falkordb"
-version = "0.12.1"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94198c6d614631e8c2c0b75549b6ce683225c75bbc248ef21c59b3b7037c975f"
+checksum = "409c12ab3e1ee1e855d09f4ec56324aa944b45ade38a8fe6e36cfefb883fd5ed"
 dependencies = [
  "backon",
  "futures-core",
