@@ -68,10 +68,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # flake.lock pins the toolchain, so a nixpkgs bump starts a fresh cache.
+          # flake.lock pins the toolchain, so a nixpkgs bump starts a fresh cache. So does a Cargo.lock
+          # change: with restore-keys, the artifacts of old dependency versions would be saved again.
           key: nix-lint-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            nix-lint-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
       - name: Clippy in the Nix dev shell
         # `just` itself comes from the dev shell, so nothing else needs installing.
         run: nix develop --command just clippy clippy-lib
