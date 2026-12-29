@@ -80,17 +80,13 @@ jobs:
         with:
           toolchain: stable
 
+      # rust-cache drops artifacts of old dependency versions before saving; a plain target/ cache
+      # kept them all and grew by ~500 MB per Cargo.lock change. Saved only from master, because a
+      # pull request's cache can't be read by other branches.
       - name: Cache cargo dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-integration-
-            ${{ runner.os }}-cargo-
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Show the FalkorDB version
         env:
